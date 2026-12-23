@@ -1,4 +1,5 @@
 module mod_anafunc
+   implicit none
 contains
 
 subroutine lowrankE(S,E,nrobs,nrens,nrmin,W,eig,truncation,ne)
@@ -13,24 +14,25 @@ subroutine lowrankE(S,E,nrobs,nrens,nrmin,W,eig,truncation,ne)
    real,    intent(out) :: eig(nrmin)
    real,    intent(in)  :: truncation
 
-   real U0(nrobs,nrmin),sig0(nrmin)
-   real X0(nrmin,nrens*ne)
+   real, allocatable :: U0(:,:),sig0(:),X0(:,:)
    integer i,j
 
-   real U1(nrmin,nrmin),VT1(1,1)
+   real, allocatable :: U1(:,:)
+   real VT1(1,1),query(1)
    real, allocatable :: work(:)
    integer lwork
    integer ierr
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 ! Compute SVD of S=HA`  ->  U0, sig0
+   allocate(U0(nrobs,nrmin),sig0(nrmin),X0(nrmin,nrens*ne),U1(nrmin,nrmin))
    call  svdS(S,nrobs,nrens,nrmin,U0,sig0,truncation)
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 ! Compute X0=sig0^{*T} U0^T E
 
-! X0= U0^T E
-   call dgemm('t','n',nrmin,nrens*ne,nrobs, 1.0/sqrt(real(ne)),U0,nrobs, E,nrobs, 0.0,X0,nrmin)
+! X0= sqrt((N-1)/(M-1)) U0^T E
+   call dgemm('t','n',nrmin,nrens*ne,nrobs, (sqrt(real(nrens-1)/real(nrens*ne-1))),U0,nrobs, E,nrobs, 0.0,X0,nrmin)
 
 
    do j=1,nrens*ne
@@ -42,14 +44,16 @@ subroutine lowrankE(S,E,nrobs,nrens,nrmin,W,eig,truncation,ne)
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 ! Compute singular value decomposition  of X0(nrmin,nrens*ne)
-   lwork=2*max(3*nrens*ne+nrobs,5*nrens*ne)
+   call dgesvd("S","N",nrmin,nrens*ne,X0,nrmin,eig,U1,nrmin,VT1,1,query,-1,ierr)
+   if (ierr /= 0) error stop "lowrankE: SVD workspace query failed"
+   lwork=max(1,ceiling(query(1)))
    allocate(work(lwork))
    eig=0.0
 
    call dgesvd('S', 'N', nrmin, nrens*ne, X0, nrmin, eig, U1, nrmin, VT1, 1, work, lwork, ierr)
    deallocate(work)
    if (ierr /= 0) then
-      print *,'mod_anafunc (lowrankE): ierr from call dgesvd 1= ',ierr; stop
+      error stop 'lowrankE: SVD failed'
    endif
 
    do i=1,nrmin
@@ -71,116 +75,62 @@ end subroutine
 
 
 subroutine eigC(R,nrobs,Z,eig)
-! Compute eigenvalue decomposition of R -> Z*eig*Z`
-! Returns eigenvectors and eigenvalues in ascending order.
+! Symmetric eigendecomposition; eigenvalues in ascending order.
    integer, intent(in) :: nrobs
-   real, intent(in)    :: R(nrobs,nrobs)
-   real, intent(out) :: Z(nrobs,nrobs)
-   real, intent(out)   :: eig(nrobs)
+   real, intent(in) :: R(nrobs,nrobs)
+   real, intent(out) :: Z(nrobs,nrobs),eig(nrobs)
+   real, allocatable :: work(:)
+   real query(1)
+   integer ierr,lwork
 
-#ifdef IBM
-   real, allocatable :: ap(:)
-   integer k
-#endif
-   real  RR(nrobs,nrobs)
-
-   real fwork(8*nrobs)
-   integer iwork(5*nrobs)
-   integer ifail(nrobs)
-   real abstol,ddum
-   integer idum,neig,ierr
-   real, external :: DLAMCH
-
-   idum=1
-
-#ifdef IBM
-! Upper packed storage as in ESSL manual
-   allocate (ap(nrobs*(nrobs+1)/2) )
-   k=0
-   do j=1,nrobs
-   do i=1,j
-       k=k+1
-       ap(k)=R(i,j)
-   enddo
-   enddo
-   call dspev(21,ap,eig,Z,nrobs,nrobs,fwork,2*nrobs)
-   deallocate(ap)
-#else
-   abstol=2.0*DLAMCH('S')
-   RR=R
-   call dsyevx('V', 'A', 'U', nrobs, RR, nrobs, ddum, ddum, idum, idum, abstol, &
-            neig, eig, Z, nrobs, fwork, 8*nrobs, iwork, ifail, ierr )
-   if (ierr /= 0)  then
-      print *,'              EigC:  dsyevx ierr     = ',ierr
-      stop
-   endif
-#endif
-
-
+   Z=R
+   call dsyev('V','U',nrobs,Z,nrobs,eig,query,-1,ierr)
+   if (ierr /= 0) error stop 'eigC: workspace query failed'
+   lwork=max(1,ceiling(query(1)))
+   allocate(work(lwork))
+   call dsyev('V','U',nrobs,Z,nrobs,eig,work,lwork,ierr)
+   if (ierr /= 0) error stop 'eigC: eigendecomposition failed'
 end subroutine
 
 
 
 subroutine eigsign(eig,nrobs,truncation)
-! Returns the inverse of the truncated eigenvalue spectrum
-implicit none
-integer, intent(in)    :: nrobs
-real,    intent(inout) :: eig(nrobs)
-real,    intent(in)    :: truncation
+! Pseudoinverse of a PSD matrix; retain the component reaching the target.
+   integer, intent(in) :: nrobs
+   real, intent(inout) :: eig(nrobs)
+   real, intent(in) :: truncation
+   real tol,largest,total,accumulated
+   integer i
 
-integer i,nrsigma
-real sigsum,sigsum1
-logical ex
-
-   inquire(file='eigenvalues.dat',exist=ex)
-   if (ex) then
-      open(10,file='eigenvalues.dat',position='append')
-         write(10,'(a,i5,a)')' ZONE  F=POINT, I=',nrobs,' J=1 K=1'
-         do i=1,nrobs
-            write(10,'(i3,g13.5)')i,eig(nrobs-i+1)
-         enddo
-      close(10)
-   else
-      open(10,file='eigenvalues.dat')
-         write(10,*)'TITLE = "Eigenvalues of C"'
-         write(10,*)'VARIABLES = "obs" "eigenvalues"'
-         write(10,'(a,i5,a)')' ZONE  F=POINT, I=',nrobs,' J=1 K=1'
-         do i=1,nrobs
-            write(10,'(i3,g13.5)')i,eig(nrobs-i+1)
-         enddo
-      close(10)
-   endif
-
-! Significant eigenvalues
-   sigsum=sum( eig(1:nrobs) )
-   sigsum1=0.0
-   nrsigma=0
+   if (.not.(truncation > 0.0 .and. truncation <= 1.0)) error stop 'eigsign: invalid truncation'
+   largest=maxval(abs(eig))
+   if (largest == 0.0) return
+   tol=epsilon(1.0)*real(nrobs)*largest
+   if (minval(eig) < -tol) error stop 'eigsign: covariance has negative eigenvalues'
+   where (eig <= tol) eig=0.0
+   total=sum(eig/largest)
+   accumulated=0.0
    do i=nrobs,1,-1
-!      print '(a,i5,g13.5)','Eigen values: ',i,eig(i)
-      if (sigsum1/sigsum < truncation) then
-         nrsigma=nrsigma+1
-         sigsum1=sigsum1+eig(i)
-         eig(i) = 1.0/eig(i)
+      if (eig(i) <= tol) then
+         eig(i)=0.0
+      elseif (truncation < 1.0 .and. accumulated >= truncation*total) then
+         eig(i)=0.0
       else
-         eig(1:i)=0.0
-         exit
+         accumulated=accumulated+eig(i)/largest
+         eig(i)=1.0/eig(i)
       endif
    enddo
-!   write(*,'(2(a,i5))')      '   analysis: Number of dominant eigenvalues: ',nrsigma,' of ',nrobs
-!   write(*,'(2(a,g13.4),a)') '   analysis: Share (and truncation)        : ',sigsum1/sigsum,' (',truncation,')'
-
-
 end subroutine
 
 
 
 subroutine genX2(nrens,nrobs,nrmin,S,W,eig,X2)
-! Generate X2= (I+eig)^{-0.5} * W^T * S
+! Generate X2= diag(sqrt(eig)) * W^T * S
    implicit none
    integer, intent(in) :: nrens
    integer, intent(in) :: nrobs
    integer, intent(in) :: nrmin ! nrmin=nrobs for A4 and nrmin for A5
-   real, intent(in)    :: W(nrobs,nrmin) !bug correction: should not affect results - mbj
+   real, intent(in)    :: W(nrobs,nrmin)
    real, intent(in)    :: S(nrobs,nrens)
    real, intent(in)    :: eig(nrmin)
    real, intent(out)   :: X2(nrmin,nrens)
@@ -206,7 +156,7 @@ subroutine genX3(nrens,nrobs,nrmin,eig,W,D,X3)
    real,    intent(in) :: eig(nrmin)
    real,    intent(in) :: W(nrobs,nrmin)
    real,    intent(in) :: D(nrobs,nrens)
-   real,    intent(out) :: X3(nrobs,nrmin)
+   real,    intent(out) :: X3(nrobs,nrens)
 
    real X1(nrmin,nrobs)
    real X2(nrmin,nrens)
@@ -270,97 +220,63 @@ end subroutine
 
 
 subroutine X5sqrt(X2,nrobs,nrens,nrmin,X5,lrandrot,lupdate_randrot,mode,lsymsqrt)
-   use m_randrot
+! Symmetric square root using only the thin right-singular-vector matrix.
+! X2 is consumed by LAPACK. X5 already contains the analyzed mean weights.
+! lsymsqrt is retained for compatibility: the invalid one-sided option is
+! no longer used. The saved rotation is shared across serial local analyses.
    use m_mean_preserving_rotation
-   implicit none
-   integer, intent(in) :: nrobs
-   integer, intent(in) :: nrens
-   integer, intent(inout) :: nrmin ! note that nrmin=nrobs in a4
-   real, intent(in)    :: X2(nrmin,nrens)
-   real, intent(inout) :: X5(nrens,nrens)
-   logical, intent(in) :: lrandrot
-   logical, intent(in) :: lupdate_randrot
-   integer, intent(in) :: mode
-   logical, intent(in) :: lsymsqrt  ! switch of Sakovs symmetrical sqrt if false
-
-   real X3(nrens,nrens)
-   real X33(nrens,nrens)
-   real X4(nrens,nrens)
-   real IenN(nrens,nrens)
+   integer, intent(in) :: nrobs,nrens,nrmin,mode
+   real, intent(inout) :: X2(nrmin,nrens),X5(nrens,nrens)
+   logical, intent(in) :: lrandrot,lupdate_randrot,lsymsqrt
    real, save, allocatable :: rot(:,:)
+   real, allocatable :: sig(:),VT(:,:),scaledVT(:,:),T(:,:),Trot(:,:),work(:)
+   real dummyU(1,1),query(1),tol
+   integer i,r,ierr,lwork
 
-
-   real U(nrmin,1),sig(nrmin),VT(nrens,nrens)
-   real, allocatable, dimension(:)   :: work,isigma
-   integer i,j,lwork,ierr
-
-
-!   print *,'              X5sqrt: lsymsqrt          = ',lsymsqrt
-!   print *,'              X5sqrt: lrandrot        = ',lrandrot
-!   print *,'              X5sqrt: lupdate_randrot = ',lupdate_randrot
-
-   if (lrandrot .and. lupdate_randrot) then
-      print *,'  analysis: mean preserving random rotation'
-      if (allocated(rot)) deallocate(rot)
-      allocate(rot(nrens,nrens))
-      call mean_preserving_rotation(rot,nrens)
-   endif
-
-! SVD of X2
-   lwork=2*max(3*nrens+nrens,5*nrens); allocate(work(lwork))
-   sig=0.0
-   call dgesvd('N', 'A', nrmin, nrens, X2, nrmin, sig, U, nrmin, VT, nrens, work, lwork, ierr)
-   deallocate(work)
-   if (ierr /= 0) then
-      print *,'X5sqrt: ierr from call dgesvd = ',ierr
-      stop
-   endif
-
-
-   if (mode == 21) nrmin=min(nrens,nrobs)
-   allocate(isigma(nrmin))
-   isigma=1.0
-   do i=1,nrmin
-      if ( sig(i) > 1.0 ) print *,'X5sqrt: WARNING (m_X5sqrt): sig > 1',i,sig(i)
-      isigma(i)=sqrt( max(1.0-sig(i)**2,0.0) )
-   enddo
-
-   do j=1,nrens
-      X3(:,j)=VT(j,:)
-   enddo
-
-
-   do j=1,nrmin
-      X3(:,j)=X3(:,j)*isigma(j)
-   enddo
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Multiply  X3* V' = (V*sqrt(I-sigma*sigma) * V' to ensure symmetric sqrt and
-! mean preserving rotation.   Sakov paper eq 13
-   if (lsymsqrt) then
-      call dgemm('n','n',nrens,nrens,nrens,1.0,X3,nrens,VT,nrens,0.0,X33,nrens)
-   else
-      X33=X3
-   endif
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Apply additional random rotation
+   if (mode /= 21 .and. mode /= 22 .and. mode /= 23) error stop 'X5sqrt: invalid mode'
+   if (nrobs < 1) error stop 'X5sqrt: no observations'
+   if (.not.lsymsqrt) print "(a)","X5sqrt: one-sided square root disabled"
    if (lrandrot) then
-      call dgemm('n','n',nrens,nrens,nrens,1.0,X33,nrens,ROT,nrens,0.0,X4,nrens)
-   else
-      X4=X33
+      if (lupdate_randrot) then
+         if (allocated(rot)) deallocate(rot)
+         allocate(rot(nrens,nrens))
+         call mean_preserving_rotation(rot,nrens)
+      elseif (.not.allocated(rot)) then
+         error stop 'X5sqrt: initialize the random rotation on the first call'
+      elseif (size(rot,1) /= nrens) then
+         error stop 'X5sqrt: ensemble size changed; regenerate the random rotation'
+      endif
    endif
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-   IenN=-1.0/real(nrens)
+   r=min(nrmin,nrens)
+   allocate(sig(r),VT(r,nrens),scaledVT(r,nrens),T(nrens,nrens))
+   call dgesvd('N','S',nrmin,nrens,X2,nrmin,sig,dummyU,1,VT,r,query,-1,ierr)
+   if (ierr /= 0) error stop 'X5sqrt: workspace query failed'
+   lwork=max(1,ceiling(query(1)))
+   allocate(work(lwork))
+   call dgesvd('N','S',nrmin,nrens,X2,nrmin,sig,dummyU,1,VT,r,work,lwork,ierr)
+   if (ierr /= 0) error stop 'X5sqrt: SVD failed'
+
+   tol=100.0*epsilon(1.0)*real(max(nrmin,nrens))
+   if (any(sig > 1.0+tol)) error stop 'X5sqrt: materially negative posterior covariance'
+   do i=1,r
+      scaledVT(i,:)=(sqrt(max(0.0,1.0-sig(i)**2))-1.0)*VT(i,:)
+   enddo
+   call dgemm('T','N',nrens,nrens,r,1.0,VT,r,scaledVT,r,0.0,T,nrens)
    do i=1,nrens
-      IenN(i,i)=  IenN(i,i) + 1.0
+      T(i,i)=T(i,i)+1.0
    enddo
 
-   call dgemm('n','n',nrens,nrens,nrens,1.0,IenN,nrens,X4,nrens,1.0,X5,nrens)
-
-   deallocate(isigma)
-
+! Left centering is equivalent to application to centered state anomalies.
+! The symmetric root and mean-preserving rotation also preserve row sums.
+   if (lrandrot) then
+      allocate(Trot(nrens,nrens))
+      call dgemm('N','N',nrens,nrens,nrens,1.0,T,nrens,rot,nrens,0.0,Trot,nrens)
+      call move_alloc(Trot,T)
+   endif
+   do i=1,nrens
+      X5(:,i)=X5(:,i)+T(:,i)-sum(T(:,i))/real(nrens)
+   enddo
 end subroutine
 
 
@@ -432,6 +348,9 @@ subroutine lowrankCinv(S,R,nrobs,nrens,nrmin,W,eig,truncation)
 
 ! Compute eigenvalue decomposition  of B(nrmin,nrmin)
    call eigC(B,nrmin,Z,eig)
+   if (minval(eig) < -100.0*epsilon(1.0)*real(nrmin)*max(1.0,maxval(abs(eig)))) &
+      error stop "lowrankCinv: non-positive-semidefinite covariance"
+   eig=max(eig,0.0)
 
 !   print *,'eig:',nrmin
 !   print '(6g11.3)',eig
@@ -496,148 +415,68 @@ end subroutine
 
 
 subroutine svdS(S,nrobs,nrens,nrmin,U0,sig0,truncation)
-   integer, intent(in)  :: nrobs
-   integer, intent(in)  :: nrens
-   integer, intent(in)  :: nrmin
-   real,    intent(in)  :: S(nrobs,nrens)
-   real,    intent(out) :: sig0(nrmin)
-   real,    intent(in)  :: U0(nrobs,nrmin)
-   real,    intent(in)  :: truncation
+! Inverse singular values of the retained numerical rank of S.
+   integer, intent(in) :: nrobs,nrens,nrmin
+   real, intent(in) :: S(nrobs,nrens),truncation
+   real, intent(out) :: U0(nrobs,nrmin),sig0(nrmin)
 
-   real S0(nrobs,nrens)
-   real VT0(1,1)
-   integer ierr
-   integer lwork
-   real, allocatable, dimension(:)   :: work
-   integer nrsigma,i
+   real, allocatable :: S0(:,:),work(:)
+   real VT0(1,1),query(1),largest,tol,total,accumulated
+   integer ierr,lwork,i
 
-   real sigsum,sigsum1
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Compute SVD of S=HA`  ->  U0, sig0
-   lwork=2*max(3*nrens+nrobs,5*nrens)
-   allocate(work(lwork))
-
+   if (nrmin /= min(nrobs,nrens)) error stop 'svdS: inconsistent dimensions'
+   if (.not.(truncation > 0.0 .and. truncation <= 1.0)) error stop 'svdS: invalid truncation'
+   allocate(S0(nrobs,nrens))
    S0=S
-   sig0=0.0
-   call dgesvd('S', 'N', nrobs, nrens, S0, nrobs, sig0, U0, nrobs, VT0, nrens, work, lwork, ierr)
-   deallocate(work)
-   if (ierr /= 0) then
-      print *,'svdS: ierr from call dgesvd 0= ',ierr; stop
-   endif
+   call dgesvd('S','N',nrobs,nrens,S0,nrobs,sig0,U0,nrobs,VT0,1,query,-1,ierr)
+   if (ierr /= 0) error stop 'svdS: workspace query failed'
+   lwork=max(1,ceiling(query(1)))
+   allocate(work(lwork))
+   call dgesvd('S','N',nrobs,nrens,S0,nrobs,sig0,U0,nrobs,VT0,1,work,lwork,ierr)
+   if (ierr /= 0) error stop 'svdS: SVD failed'
 
-   sigsum=0.0
+   largest=maxval(sig0)
+   if (largest == 0.0) return
+   tol=epsilon(1.0)*real(max(nrobs,nrens))*largest
+   where (sig0 <= tol) sig0=0.0
+   total=sum((sig0/largest)**2)
+   accumulated=0.0
    do i=1,nrmin
-      sigsum=sigsum+sig0(i)**2
-   enddo
-
-   sigsum1=0.0
-! Significant eigenvalues.
-   nrsigma=0
-   do i=1,nrmin
-      if (sigsum1/sigsum < truncation) then
-         nrsigma=nrsigma+1
-         sigsum1=sigsum1+sig0(i)**2
+      if (sig0(i) <= tol) then
+         sig0(i)=0.0
+      elseif (truncation < 1.0 .and. accumulated >= truncation*total) then
+         sig0(i)=0.0
       else
-         sig0(i:nrmin)=0.0
-         exit
+         accumulated=accumulated+(sig0(i)/largest)**2
+         sig0(i)=1.0/sig0(i)
       endif
    enddo
-
-!   write(*,'(a,i5,g13.5)') '   analysis: dominant singular values and share ',nrsigma,sigsum1/sigsum
-!   write(*,'(5g11.3)')sig0
-
-   do i=1,nrsigma
-       sig0(i) = 1.0/sig0(i)
-   enddo
-
 end subroutine
 
 subroutine exact_diag_inversion(S,D,X5,nrens,nrobs)
-!        Exact inversion with diagonal R using: S' ( SS' + I )^{-1} == (S'S + I)^(-1) S'
-!        Analysis becomes
-!         mema = memf (I + (SS'+I)^{-1} D)
-!              = memf (I + (S'S + I)^{-1} S' D)
-!              = memf (I + Z L^{-1} Z') S' D)
-!        In this formula S and D are both normalized by sqrt(N-1)
-!        The eigen value decomposition is of dimension N (rather than m)
-   integer, intent(in)   :: nrens
-   integer, intent(in)   :: nrobs
-   real, intent(in)      :: S(nrobs,nrens)
-   real, intent(in)      :: D(nrobs,nrens)
-   real, intent(out)     :: X5(nrens,nrens)
-   real, allocatable :: SS(:,:),SD(:,:),ZSD(:,:)
-   real, allocatable :: eig(:)
-   real, allocatable :: Z(:,:)
-   real n1,n2
-   integer i,j
-   real sigacc,sigsum
-   integer nrsigma,m
+! Complete ensemble transformation for unnormalized, whitened S and D:
+! X5 = I + (I+S^T*S/(N-1))^{-1} S^T*D/(N-1).
+! G is positive definite, so no pseudoinverse or truncation is required.
+   integer, intent(in) :: nrens,nrobs
+   real, intent(in) :: S(nrobs,nrens),D(nrobs,nrens)
+   real, intent(out) :: X5(nrens,nrens)
+   real, allocatable :: G(:,:)
+   real fac
+   integer i,info
 
-
-   allocate(SS(nrens,nrens))
-   allocate(SD(nrens,nrens))
-   allocate(Z(nrens,nrens))
-   allocate(eig(nrens))
-   allocate(ZSD(nrens,nrens))
-
-   n1=1.0/real(nrens-1)
-
-   ! form S'S+I
-   call dgemm('t','n',nrens,nrens,nrobs,n1,S,nrobs,S,nrobs,0.0,SS,nrens)
+   if (nrens < 2) error stop 'exact_diag_inversion: need at least two members'
+   allocate(G(nrens,nrens))
+   fac=1.0/real(nrens-1)
+   call dgemm('T','N',nrens,nrens,nrobs,fac,S,nrobs,S,nrobs,0.0,G,nrens)
+   call dgemm('T','N',nrens,nrens,nrobs,fac,S,nrobs,D,nrobs,0.0,X5,nrens)
    do i=1,nrens
-      SS(i,i)=SS(i,i)+1.0
+      G(i,i)=G(i,i)+1.0
    enddo
-
-   ! SD=S'*D with S scaled by sqrt(N-1)
-   n2=sqrt(n1)
-   call dgemm('t','n',nrens,nrens,nrobs,n2,S,nrobs,D,nrobs,0.0,SD,nrens)
-
-   ! eigenvalue decomp of SS
-   call eigC(SS,nrens,Z,eig)
-
-   sigsum=sum(eig)
-   sigacc=0.0
-   do m=nrens,1,-1
-      sigacc=sigacc+eig(m)
-      if (sigacc/sigsum < 0.99999) then
-         eig(m)=1.0/eig(m)
-      else
-         eig(m)=0.0
-      endif
+   call dposv('U',nrens,nrens,G,nrens,X5,nrens,info)
+   if (info /= 0) error stop 'exact_diag_inversion: Cholesky solve failed'
+   do i=1,nrens
+      X5(i,i)=X5(i,i)+1.0
    enddo
-
-   nrsigma=nrens
-   do m=nrens,1,-1
-      if (eig(m)==0.0 .and. m /= 1) then
-!         print '(tr7,a,i0)','Number of eigen values: ',nrens-m+1
-         nrsigma=nrens-m+1
-         exit
-      endif
-   enddo
-   if (nrsigma /= nrens) then
-      print '(a,2i5)','WARNING: truncation applied in mod_anafunc..exact_diag_inversion',nrsigma,nrens
-   endif
-
-   ! ZSD=Z'*SD
-   call dgemm('t','n',nrens,nrens,nrens,1.0,Z,nrens,SD,nrens,0.0,ZSD,nrens)
-
-   ! ZSD=eig^{-1} ZSD
-   do j=1,nrens
-      ZSD(:,j)=eig(:)*ZSD(:,j)
-   enddo
-
-   ! X5=Z * (eig^{-1} ZSD)
-   call dgemm('n','n',nrens,nrens,nrens,1.0,Z,nrens,ZSD,nrens,0.0,X5,nrens)
-
-!   do i=1,nrens
-!      X5(i,i)=X5(i,i)+1.0
-!   enddo
-
-   deallocate(eig)
-   deallocate(Z)
-   deallocate(SS)
-   deallocate(SD)
-   deallocate(ZSD)
 end subroutine
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!1
@@ -676,6 +515,7 @@ subroutine inflationfactor(X5,nrens,inffac)
          stdverens=stdverens+verens(i,j)**2
       enddo
       stdverens=sqrt(stdverens/real(nrens))
+      if (stdverens <= tiny(1.0)) error stop "inflationfactor: degenerate reference ensemble"
       do j=1,nrens
          verens(i,j)=verens(i,j)/stdverens
       enddo
@@ -703,10 +543,36 @@ subroutine inflationfactor(X5,nrens,inffac)
    enddo
    stdverens=sum(std(1:ndim))/real(ndim)
 
+   if (stdverens <= epsilon(1.0)) error stop "inflationfactor: collapsed reference ensemble"
    inffac=1.0/stdverens
 
 end subroutine
 
+
+
+subroutine inflationfactor_variance(X5,nrens,inffac)
+! Deterministic unit-variance isotropic reference in the centered subspace.
+! gamma=||P X5 P||_F^2/(N-1) is the mean variance ratio. Unlike
+! inflationfactor(), this targets the mean variance, not the mean std. dev.
+   integer, intent(in) :: nrens
+   real, intent(in) :: X5(nrens,nrens)
+   real, intent(out) :: inffac
+   real, allocatable :: T(:,:)
+   real gamma
+   integer i
+   if (nrens < 2) error stop 'inflationfactor_variance: invalid ensemble size'
+   allocate(T(nrens,nrens))
+   T=X5
+   do i=1,nrens
+      T(:,i)=T(:,i)-sum(T(:,i))/real(nrens)
+   enddo
+   do i=1,nrens
+      T(i,:)=T(i,:)-sum(T(i,:))/real(nrens)
+   enddo
+   gamma=sum(T*T)/real(nrens-1)
+   if (.not.(gamma > epsilon(1.0)**2)) error stop 'inflationfactor_variance: collapsed transformation'
+   inffac=1.0/sqrt(gamma)
+end subroutine inflationfactor_variance
 
 
 subroutine inflateA(ndim,nrens,A,inflation)

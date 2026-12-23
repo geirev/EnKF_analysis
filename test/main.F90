@@ -15,23 +15,19 @@ program main
    implicit none
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 ! Analysis scheme to use
-   integer mode_analysis    ! 10 Stochastic EnKF, Exact inversion with diagonal R
-                            ! 11 Stochastic EnKF, Eigen value decomposition of (SS'+(N-1)R)
-                            ! 12 Stochastic EnKF, Eigen value decomposition of (SS'+(N-1)Re)  Re=EE'
-                            ! 13 Stochastic EnKF, Subspace inversion of        (SS'+(N-1)EE)
-                            ! 21 SQRT EnKF, Subspace inversion of        (SS'+R)
-                            ! 22 SQRT EnKF, Subspace inversion of        (SS'+(N-1)Re)        Re=EE'
-                            ! 23 SQRT EnKF, Subspace inversion of        (SS'+EE')
-                            ! 00, special case assuming Gaussian measurement errors and preproc and mode 10
+   integer mode_analysis    ! 10: stochastic, exact diagonal/whitened R
+                            ! 11: stochastic, full observation-space inversion
+                            ! 12: stochastic, projected subspace using sampled R
+                            ! 13: stochastic, projected subspace using E
+                            ! 21: SQRT, full observation-space inversion
+                            ! 22: SQRT, projected subspace using sampled R
+                            ! 23: SQRT, projected subspace using E
+                            ! 00: SVD whitening of sampled R, then mode 10
 
-! Main "tests" of consistency between schemes:
-! nrobs < nrens, truncation=1.00, covmodel=diagonal, lsymsqrt=true, lrandrot=true, inflation=0, localization=0
-!   ==> 10, 11, 21 gives exactly same solution for the mean (all uses exact diagonal R) Note we are now using R=EE
-!   ==> 12, 13, 22, 23 gives exactly same solution for the mean (all uses ensemble R)
-!   ==> 10, 11, gives exactly same variance (different solvers with exact R=I)
-!   ==> 12, 13 gives exactly same variance (subspace solvers with ensemble R)
-!   ==> 23, 23 gives exactly same variance (subspace solvers with ensemble R)
-
+! Regression tests are in regression/regression.F90 (deterministic, no sampling dependency).
+! With full row rank S and no truncation, modes 12/13 and 22/23 respectively
+! give the same results for the common sampled R. Modes 10/11/21 have the
+! same analyzed mean for diagonal R when the stochastic perturbations are centered.
 
 ! Model for measurements and errors
    integer, parameter :: nrobs=50                 ! Number of measurements
@@ -48,12 +44,12 @@ program main
    real               :: inivar=1.0                ! Variance of initial ensemble
 
 ! Options
-   logical            :: lsymsqrt=.true.           ! Always use Sakovs symmetrical square root rather than one-sided
+   logical            :: lsymsqrt=.true.           ! Compatibility flag; symmetric root always used
    logical            :: lrandrot=.false.          ! Introduce a mean-preserving random rotation in SQRT schemes
    real               :: truncation=0.99           ! SVD truncation in inversion
 
 ! Inflation
-   integer            :: inflate=0                 ! Inflation(0=off, 1=multiplicative, 2=adaptive according to Evensen 2009)
+   integer            :: inflate=0                 ! Inflation(0=off, 1=multiplicative, 2=adaptive, 3=deterministic variance)
    real               :: infmult=1.0               ! Factor for multiplicative inflation (also used to scale adaptive inflation if /=1.0)
 
 ! Localization
@@ -113,7 +109,7 @@ program main
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 ! Generating the measurements uniformly throughout the domain
-   print '(a)','main: generating measurements by first guess'
+   print '(a)','main: generating measurements from truth'
    dobs=real(nx)/real(nrobs)
    do m=1,nrobs
       obspos(m)= nint(real(m-1)*dobs + 0.5*dobs)
@@ -127,7 +123,7 @@ program main
    print '(a)','main: sampling measurement pert into E0'
    call obspert(E0,nrens*ne,nrobs,.true.,dx,rd,covmodel,obspos)
 ! Introduce correct variances
-   E0(:,:)=sqrt(obsvar)*E0(:,:)
+   E0(:,:)=sqrt(obsvar*real(nrens*ne-1)/real(nrens*ne))*E0(:,:)
    print '(a)','main: measurement pert ok'
    print *
 
@@ -137,7 +133,7 @@ program main
    call pseudo1D(mem0,nx,nrens,rh,dx,nx)
    call fixsample1D(mem0,nx,nrens)
    do j=1,nrens
-      mem0(:,j)=fg(:) + sqrt(inivar)*mem0(:,j)
+      mem0(:,j)=fg(:) + sqrt(inivar*real(nrens-1)/real(nrens))*mem0(:,j)
    enddo
    ic=3 ! Prior (should be equal to fg)
    call ensmean(mem0,ave(1,ic),nx,nrens)

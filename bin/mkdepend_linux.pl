@@ -31,11 +31,9 @@ foreach $file (<*.F *.F90>) {
 
   
   # cpp include dependencies
-  $found=0 ;
   if (open INPUT,"<$file") {
      while (<INPUT>) { 
         chop;
-        if (/^#if||/i) { $found = 1} 
         if (/^#include/i) {
            s/^#include[ ]*//;
            s/[\<\>"]//g ;

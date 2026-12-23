@@ -1,9 +1,8 @@
 analysis2_EnOI.o:      makefile
-analysis2_EnOI.o:      m_multa.o
+analysis2_EnOI.o:      mod_anafunc.o
 analysis2_EnOI.o:      MODEL.CPP
 analysis.o:      makefile
 analysis.o:      m_ensmean.o
-analysis.o:      m_ensvar.o
 analysis.o:      m_multa.o
 analysis.o:      mod_anafunc.o
 analysis.o:      MODEL.CPP

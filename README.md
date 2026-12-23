@@ -1,49 +1,156 @@
 # EnKF_analysis
-EnKF analysis routines in Fortran 90.  Stochastic and SQRT formulations with subspace inversion. 
 
-lib:     The EnKF analysis routines and a makefile for compiling a library libenkfanalysis.a
-The analysis library contains the basic update algorithm using a variety of inversion
-schemes. We currently include stochastic and SQRT formulation with different ways of computing the
-inverse of (SS'+(N-1)R). Using ensemble subspace inversion with representation of R in terms of 
-measurement perturbations provides for very efficient (linear in measurements) update computations
-even with correlated measurement errors.  An efficient "exact inversion scheme" is also provided
-for the case with diagonal R.  The library also contains support for multiplicative inflation
-including an adaptive variant where the inflation factor is computed to minimize variance reduction
-due to spurious correlations.
+Fortran ensemble Kalman analysis routines for stochastic and deterministic
+(square-root) updates, with observation-space and projected subspace inversion,
+mean-preserving rotations, inflation, and an example of global/local analysis.
 
-It is recommended that the analysis routine is called from the enkf routine located in the test
-directory.  This routine includes support for distance based and adaptive localization, it scales
-matrices for stable computations in the case with variables of varying magnitudes.
+## Build and test
 
+Requirements: a Fortran compiler, BLAS and LAPACK. The original 1D example also
+requires FFTW3 and the companion [EnKF_sampling](https://github.com/geirev/EnKF_sampling)
+repository in a sibling directory.
 
-support: Some additional routines for defining a model state and reading/writing it to file.
+On Ubuntu with GNU Fortran:
 
-test:    A test or example program used to verify the analysis scheme with different options.
-These routines are used to verify some basic properties of the different analysis schemes as 
-well as studying their numerical behaviour.
-
-Installation:
-```
-git clone git@github.com:geirev/EnKF_sampling.git
-git clone git@github.com:geirev/EnKF_analysis.git
-pushd EnKF_sampling/lib
-make BUILD=../../EnKF_analysis/build
-popd
-pushd EnKF_analysis/lib
-make BUILD=../../EnKF_analysis/build
-popd
+```sh
+sudo apt install gfortran libblas-dev liblapack-dev libfftw3-dev
+git clone https://github.com/geirev/EnKF_sampling.git
+git clone https://github.com/geirev/EnKF_analysis.git
+cd EnKF_analysis
+make -C lib -j
+make -C test -j BINDIR="$HOME/bin"
+"$HOME/bin/testEnKF"
 ```
 
-Then compile and run the test program
-```bash
-cd EnKF_analysis/test
-make BINDIR=$(HOME)/bin
-testEnKF
+Only the second make invocation requires the sampling library. The test makefile
+builds both libraries if necessary. BUILD can be specified to use a different
+build directory; for example `make -C lib BUILD=/path/to/application/build`.
+Use a clean/separate build directory when changing compiler or precision flags.
+`DEBUG=1` enables array checks and floating-point traps with GNU Fortran.
+`CF90`, `FFLAGS`, `LINKFLAGS`, `LIBS`, and `SAMPLING_DIR` can be overridden.
+
+The deterministic regression suite requires only BLAS and LAPACK:
+
+```sh
+make -C lib check
+# or
+bash test/regression/run.sh
 ```
 
-Note that for the test made here, both lib and test files are compiled in the same build catalog. Thus,
-as long as lib is compiled first, all the library module files are available for the test program.
+It uses an isolated temporary build and exits with a nonzero status on failure.
 
-In a real application I suggest that you change the build dir in the lib/makefile to correspond to the
-build dir of your application,  and run make to install libanalysis.a and the .mod files in that 
-directory.  See, e.g., https://www.linuxquestions.org/questions/programming-9/fortran-90-and-shared-libraries-699152/
+## Calling the library
+
+`analysis` remains an **external** subroutine with the original positional API:
+
+```fortran
+call analysis(A, R, E, S, D, innov, ndim, nrens, nrobs, verbose, &
+              truncation, mode, lrandrot, lupdate_randrot, lsymsqrt, &
+              inflate, infmult, ne)
+```
+
+The library uses real arrays with double-precision BLAS/LAPACK. Compile the
+caller and the library consistently (GNU Fortran: `-fdefault-real-8`).
+This preserves the existing precision and calling convention rather than
+introducing a new module-based interface.
+
+The state ensemble is viewed as an explicit-shape array `A(ndim,nrens)`.
+For a contiguous Fortran array laid out with the member dimension last, such as
+`A(nx,ny,nz,nrens)`, set `ndim=nx*ny*nz` and pass it directly through
+sequence association. There is no need to reshape or copy the state.
+Noncontiguous sections do not have this same direct-storage guarantee.
+
+Let N = nrens, m = nrobs, and M = N*ne:
+
+| Argument | Dimensions | Meaning |
+|---|---|---|
+| A | ndim by N | Forecast ensemble; updated in place |
+| S | m by N | Predicted observations minus their ensemble mean, **not divided by sqrt(N-1)** |
+| D | m by N | Perturbed innovations: observation + perturbation - predicted observation |
+| innov | m | Unperturbed innovation: observation - mean(predicted observation) |
+| R | m by m | Observation-error covariance, not modified |
+| E | m by M | Centered observation-error perturbations; sample covariance is E E^T/(M-1) |
+
+For modes 10, 13, and 23, `R` is unused; `R(m,1)` is sufficient. Only modes
+13 and 23 read `E` in the core analysis (the stochastic innovations are already
+in D), so other modes can pass `E(m,1)`. Both dummy arguments have an
+assumed-size last dimension to support these compact placeholders without
+changing the rank or the argument order.
+
+### Analysis modes
+
+| Mode | Update | Inversion |
+|---|---|---|
+| 10 | Stochastic | Exact ensemble-space Cholesky solve; S and D must already be whitened |
+| 11 | Stochastic | Full eigendecomposition of S S^T + (N-1) R |
+| 12 | Stochastic | Projected subspace inversion using R |
+| 13 | Stochastic | Projected subspace inversion using E |
+| 21 | SQRT | Full observation-space eigendecomposition using R |
+| 22 | SQRT | Projected subspace inversion using R |
+| 23 | SQRT | Projected subspace inversion using E |
+| 00 | Stochastic | Example wrapper only: SVD whitening of sampled R followed by mode 10 |
+
+Mode 10 does not truncate eigenvalues. The existing derivation in doc/exact_inversion.tex
+uses an equivalent eigendecomposition; the implementation now solves the SPD system
+with Cholesky. The internal helper exact_diag_inversion now returns the complete X5
+transformation, including identity and all normalization factors. If R is diagonal, whiten each row of S
+and D with the inverse observation-error standard deviation. For SPD correlated
+R, whitening with a suitable covariance factor also makes mode 10 exact.
+Mode 00 uses all numerically significant singular values of E; if E is rank
+deficient this is a projected whitening, not an exact inversion of a full-rank R.
+
+Projected subspace inversion is not generally identical to full inversion when
+the observation-error covariance couples the retained and discarded subspaces.
+When R is the sample covariance of the same centered E, pairs 12/13 and 22/23
+use consistent covariance normalization. Truncation is a retained variance
+fraction in (0,1]; 1 retains the numerical rank.
+
+`lsymsqrt` is retained for source compatibility, but the symmetric square root
+is always used. The one-sided option did not generally preserve the mean.
+For a serial local analysis, set `lupdate_randrot=.true.` on the first active
+local update and false for the others. The cached rotation is checked for
+initialization and ensemble size, but is **not safe for independent concurrent
+random-rotation analysis instances**. Parallel applications should pass/manage
+an explicit shared rotation in a future interface or use separate processes.
+
+### Inflation
+
+- 0: off.
+- 1: multiplicative standard-deviation scale `infmult`.
+- 2: original stochastic reference-ensemble adaptive standard-deviation method.
+- 3: optional deterministic reference-ensemble **mean variance** method. It uses
+  the inverse square root of the squared Frobenius norm of the double-centered
+  transformation divided by N-1. This is a different objective from mode 2,
+  not an algebraically identical replacement.
+
+For modes 2 and 3 the computed scale is adjusted by
+`1 + (inffac-1)*infmult`.
+
+### Example wrapper
+
+`test/m_enkf.F90` contains both global and selective local analysis. It does
+not mutate the input E or the requested mode. The wrapper centers the full
+error ensemble for covariance estimation, then separately centers the first
+N perturbations used in stochastic innovations. It retains the original
+grid-point units for the distance cutoff.
+
+For diagonal covariance, modes 10, 11 and 21 use the prescribed obsvar;
+modes 12/13/22/23/00 use the common sampled covariance. For Gaussian
+covariance, the wrapper now uses the same supplied E across schemes to estimate
+R (rather than independently sampling 10,000 perturbations for modes 11/21).
+Thus differences between full and projected solvers can be compared with a
+common sampled covariance. Mode 10 with Gaussian errors uses only the diagonal;
+mode 00 whitens the sampled correlated covariance.
+
+The wrapper never builds dense R in modes 10, 13, 23 and 00. Local analysis
+constructs only the required covariance submatrix, when needed. The
+`EnKF_sampling` routine `fixsample1D` currently uses population variance; the
+example compensates in main.F90 to obtain the intended sample variance without
+changing the shared sampling API.
+
+## Repository layout
+
+- lib: core analysis and static-library build.
+- test: 1D stochastic example, localization wrapper and deterministic regression suite.
+- support: optional model-specific state and I/O routines.
+- doc: mathematical and illustrative documentation.

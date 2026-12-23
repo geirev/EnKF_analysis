@@ -51,11 +51,11 @@ function wtime ( )
 !
   implicit none
 
-  integer, parameter :: rk = kind ( 1.0D+00 )
+  integer, parameter :: rk = kind ( 1.0 )
 
-  integer clock_max
-  integer clock_rate
-  integer clock_reading
+  integer(kind=8) clock_max
+  integer(kind=8) clock_rate
+  integer(kind=8) clock_reading
   real ( kind = rk ) wtime
 
   call system_clock ( clock_reading, clock_rate, clock_max )

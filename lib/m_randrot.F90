@@ -27,16 +27,16 @@ subroutine randrot(Q,nrens)
 !$OMP CRITICAL
 ! QR factorization
    call dgeqrf(nrens, nrens, Q, nrens, sigma, work, 10*nrens, ierr )
-   if (ierr /= 0) print *, 'randrot: dgeqrf ierr=',ierr
+   if (ierr /= 0) error stop 'randrot: QR factorization failed'
 
    do i=1,nrens
-      diagR(i)=Q(i,i)/abs(Q(i,i))
+      diagR(i)=sign(1.0,Q(i,i))
 !      print '(a,2f12.4)','R(i,i), diagR(i) ',Q(i,i), diagR(i)
    enddo
 
 ! Construction of Q
    call dorgqr(nrens, nrens, nrens, Q, nrens, sigma, work, 10*nrens, ierr )
-   if (ierr /= 0) print *, 'randrot: dorgqr ierr=',ierr
+   if (ierr /= 0) error stop 'randrot: Q construction failed'
 !$OMP END CRITICAL
 
    do i=1,nrens

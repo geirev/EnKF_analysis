@@ -4,7 +4,7 @@ subroutine residuals(ave,var,cc,nx,nc)
    integer, intent(in)           :: nx
    integer, intent(in)           :: nc
    real, intent(in)              :: ave(nx,nc)
-   real, intent(inout)           :: var(nx,nc)
+   real, intent(in)           :: var(nx,nc)
    character(len=12), intent(in) :: cc(nc)
    real norm    
    integer ic,jc
@@ -17,7 +17,6 @@ subroutine residuals(ave,var,cc,nx,nc)
    print '(a)','Dumping resuduals between methods etc'
    resave=0.0
    resstd=0.0
-   var=sqrt(var)
    norm=sqrt(dot_product(ave(1:nx,1),ave(1:nx,1))/real(nx))
    do jc=1,nc
    do ic=1,nc
@@ -30,7 +29,7 @@ subroutine residuals(ave,var,cc,nx,nc)
 !   write(*,'(tr12,100i12)')(jc,jc=1,nc)
    write(*,'(tr23,100a12)')(cc(jc),jc=1,nc)
    do jc=1,nc
-      write(*,'(i5,tr2,a12,100f12.6)')jc,cc(jc),resave(1:jc-1,jc)/norm
+      write(*,'(i5,tr2,a12,100f12.6)')jc,cc(jc),resave(1:jc-1,jc)/max(norm,tiny(1.0))
    enddo
 
    write(*,'(a)')'Standard deviations:'

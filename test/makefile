@@ -1,91 +1,74 @@
-BUILD = ../build
-VPATH = .:$(BUILD)
-
-.SUFFIXES:
-.SUFFIXES: .o .F90 .f90 .F .f .H .h
-
-
-
-LD = gfortran
-CF90 = gfortran
-CF77 = gfortran
-
-FFLAGS = -c -g -fdefault-real-8 -C -u -Xlist -O2 -std=gnu -fimplicit-none -frange-check -fmax-errors=10 -pedantic -pedantic-errors -Waliasing -Wampersand -Wcharacter-truncation -Wline-truncation -Wsurprising -Wno-tabs -Wunderflow -ffpe-trap=invalid,zero,overflow -Wunused -Werror -O3
-
-F77FLG =
-F90FLG =
-LINKFLAGS =
-CPPARCH =
-CPPMODEL  =
-
-CPPFLAGS = -traditional -P $(CPPARCH) $(CPPMODEL)
-
-LIBS =    ./libenkfanalysis.a ./libsampling.a -lblas -lfftw3 -llapack
-
-BINDIR = $(HOME)/bin
-
+# Test/example executable. Sampling and analysis libraries share BUILD.
+.DEFAULT_GOAL := all
+BUILD ?= ../build
+builddir := $(abspath $(BUILD))
+BINDIR ?= $(HOME)/bin
+SAMPLING_DIR ?= ../../EnKF_sampling
+samplinglib := $(abspath $(SAMPLING_DIR))/lib
+FC = gfortran
+CF90 ?= $(FC)
+LD = $(CF90)
 CPP = /usr/bin/cpp
-
-# Rules for running cpp and updating files in $(BUILD) directory
-.H.h:
-	@mkdir -p $(BUILD)
-	@rm -f ./$(BUILD)/$*.h
-	cat MODEL.CPP $*.H | $(CPP) $(CPPFLAGS) > ./$(BUILD)/$*.h
-
-
-.F90.o:
-	@mkdir -p $(BUILD)
-	@rm -f ./$(BUILD)/$*.f90
-	@cat MODEL.CPP $*.F90 | $(CPP) $(CPPFLAGS) > ./$(BUILD)/$*.f90
-	cd $(BUILD) ; $(CF90) $(FFLAGS) $(F90FLG) -o $*.o $*.f90
-
-.F.o:
-	@mkdir -p $(BUILD)
-	@rm -f ./$(BUILD)/$*.f
-	@cat MODEL.CPP $*.F | $(CPP) $(CPPFLAGS) > ./$(BUILD)/$*.f
-	cd $(BUILD) ; $(CF77) $(FFLAGS) $(F77FLG) -o $*.o $*.f
-
-
+DEBUG ?= 0
+ifeq ($(DEBUG),1)
+  FFLAGS ?= -O0 -g -fdefault-real-8 -fcheck=all -ffpe-trap=invalid,zero,overflow
+else
+  FFLAGS ?= -O2 -g -fdefault-real-8
+endif
+LIBS ?= -llapack -lblas -lfftw3
 
 include source.files
 include target.mk
+# m_ensmean and m_ensvar are already included in libenkfanalysis.a.
+SOURCES := $(filter-out m_ensmean.F90 m_ensvar.F90,$(F90SOURCE))
+OBJECTS = $(addprefix $(builddir)/,$(SOURCES:.F90=.o))
+analysislib = $(builddir)/libenkfanalysis.a
+samplingarchive = $(builddir)/libsampling.a
+executable = $(builddir)/$(TARGET)
 
-INCFILES =$(INCSOURCE:.H=.h)
-F90FILES =$(F90SOURCE:.F90=.f90)
-F77FILES =$(F77SOURCE:.F=.f)
-OBJECTS = $(F90SOURCE:.F90=.o) $(F77SOURCE:.F=.o)
+.PHONY: all libs FORCE install clean check new source depend tags
+all: install
+libs: $(analysislib) $(samplingarchive)
 
+$(builddir):
+	mkdir -p "$@"
 
-all: libenkfanalysis.a new $(TARGET) install
+# Re-enter each library build to notice changed sources. The sampling
+# makefile expects BUILD relative to its own directory, and its explicit
+# archive target avoids regenerating its committed dependency files.
+$(analysislib): FORCE | $(builddir)
+	$(MAKE) -C ../lib BUILD="$(builddir)" CF90="$(CF90)" FFLAGS="$(FFLAGS)" DEBUG=$(DEBUG)
+$(samplingarchive): FORCE | $(builddir)
+	$(MAKE) -C "$(samplinglib)" libsampling.a BUILD="$$(realpath --relative-to="$(samplinglib)" "$(builddir)")" CF90="$(CF90)" FFLAGS="-c $(FFLAGS)"
 
-libs: libsampling.a libenkfanalysis.a
+$(builddir)/%.o: %.F90 MODEL.CPP makefile $(analysislib) $(samplingarchive) | $(builddir)
+	cat MODEL.CPP "$<" | $(CPP) -traditional -P $(CPPARCH) $(CPPMODEL) $(CPPFLAGS) > "$(builddir)/$*.f90"
+	cd "$(builddir)" && $(CF90) $(FFLAGS) $(F90FLG) -c "$*.f90" -o "$*.o"
 
-libsampling.a:
-	cd ../../EnKF_sampling/lib; make BUILD=../../EnKF_analysis/build
+$(builddir)/m_enkf.o: $(addprefix $(builddir)/,m_preexact.o m_wtime.o)
+$(builddir)/m_obspert.o: $(builddir)/mod_dimensions.o
+$(builddir)/main.o: $(addprefix $(builddir)/,m_dumpensemble.o m_enkf.o m_measurements.o m_obspert.o mod_dimensions.o m_residuals.o m_tecsol.o)
 
-libenkfanalysis.a:
-	cd ../../EnKF_analysis/lib; make BUILD=../../EnKF_analysis/build
+$(executable): $(OBJECTS) $(analysislib) $(samplingarchive)
+	$(LD) $(LINKFLAGS) -o "$@" $(OBJECTS) "$(analysislib)" "$(samplingarchive)" $(LIBDIR) $(LIBS)
 
-$(TARGET): $(INCFILES) $(OBJECTS)
-	@mkdir -p $(BUILD)
-	cd ./$(BUILD) ; $(LD) $(LINKFLAGS) -o $(TARGET) $(OBJECTS) $(LIBDIR) $(LIBS)
+.PHONY: $(TARGET)
+$(TARGET): $(executable)
 
-install:
-	cp $(BUILD)/$(TARGET) $(BINDIR)
+install: $(executable)
+	mkdir -p "$(BINDIR)"
+	install -m 755 "$(executable)" "$(BINDIR)/$(TARGET)"
+
+check:
+	FC="$(CF90)" bash regression/run.sh
 
 clean:
-	cd $(BUILD) ; rm -rf *.o *.mod *.f90 rii_files lib*.a
+	rm -f $(OBJECTS) $(OBJECTS:.o=.f90) $(addprefix $(builddir)/,m_dumpensemble.mod m_enkf.mod m_getd.mod m_measurements.mod m_obspert.mod mod_dimensions.mod m_preexact.mod m_residuals.mod m_tecsol.mod m_wtime.mod) "$(executable)"
 
 new: source depend
-
 source:
-	../bin/mksource.sh > source.files
-
+	bash ../bin/mksource.sh > source.files
 depend:
 	../bin/mkdepend_linux.pl | sort -u > depends.file
-
-tags: $(F90FILES) $(F77FILES) $(INCFILES)
+tags:
 	ctags *.F90
-	#f90tags.sh
-
-include depends.file

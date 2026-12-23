@@ -1,95 +1,36 @@
 module m_preexact
-contains
-subroutine preexact(E,S,D,nrobs,nrens,nre)
-!   use mod_anafunc
    implicit none
-   integer, intent(in) :: nrobs
-   integer, intent(in) :: nrens
-   integer, intent(in) :: nre
-   integer nrmin
+contains
+subroutine preexact(E,S,D,nrobs,nrens,nre,nrank)
+! Whiten S and D using the numerically significant singular values of
+! E/sqrt(nre-1). If R is rank deficient, this is a projected whitening.
+! The first nrank rows of S and D contain the whitened system.
+   use mod_anafunc, only: svdS
+   integer, intent(in) :: nrobs,nrens,nre
+   integer, intent(out), optional :: nrank
+   real, intent(in) :: E(nrobs,nre)
+   real, intent(inout) :: S(nrobs,nrens),D(nrobs,nrens)
+   real, allocatable :: U(:,:),sigma(:),S0(:,:),D0(:,:)
+   integer r,m,k
 
-   real,    intent(in)    :: E(nrobs,nre)
-   real,    intent(inout) :: D(nrobs,nrens)
-   real,    intent(inout) :: S(nrobs,nrens)
-
-   integer m
-   real E0(nrobs,nre)
-   real U(nrobs,min(nrobs,nre))
-   real sigma(min(nrobs,nre))
-   real S0(min(nrobs,nre),nrens)
-   real D0(min(nrobs,nre),nrens)
-
-   real VT(1,1)
-   integer ierr
-   integer lwork
-   real, allocatable, dimension(:)   :: work
-
-   real sigacc,sigsum
-   integer nrsigma
-
-   nrmin=min(nrobs,nre)
-
-   print '(tr7,a,4(tr1,i0))','preexact: transformation nrobs,nrens,nre,nrmin',nrobs,nrens,nre,nrmin
-
-   E0=E/sqrt(real(nre-1))
-   sigma=0.0
-   lwork=2*max(3*nre+nrobs,5*nre)
-   allocate(work(lwork))
-   sigma=0.0
-   call dgesvd('S', 'N', nrobs, nre, E0, nrobs, sigma, U, nrobs, VT, nre, work, lwork, ierr)
-   deallocate(work)
-   if (ierr /= 0) then
-      print '(tr7,a,i2)','prexact: ierr from call dgesvd 0= ',ierr; stop
+   if (nre < 2) error stop 'preexact: need at least two perturbations'
+   r=min(nrobs,nre)
+   allocate(U(nrobs,r),sigma(r),S0(r,nrens),D0(r,nrens))
+   call svdS(E/sqrt(real(nre-1)),nrobs,nre,r,U,sigma,1.0)
+   k=count(sigma > 0.0)
+   if (present(nrank)) nrank=k
+   if (k == 0) then
+      S=0.0
+      D=0.0
+      return
    endif
-
-   sigsum=sum(sigma)
-   sigacc=0.0
-   do m=1,nrmin
-      sigacc=sigacc+sigma(m)
-      if (sigacc/sigsum < 0.99999) then
-         sigma(m)=1.0/sigma(m)
-      else
-         sigma(m)=0.0
-      endif
-   enddo
-
-   nrsigma=nrmin
-   do m=1,nrmin
-      if (sigma(m)==0.0) then
-         print '(a,I5)','       Number of sigma values: ',m-1
-         nrsigma=m-1
-         exit
-      endif
-   enddo
-!   print '(a)','sigma:'
-!   print '(10f10.4)',1.0/sigma(1:m-1)
-
-!   S0=matmul(transpose(U),S)
-   call dgemm('t','n',nrmin,nrens,nrobs,1.0,U,nrobs,S,nrobs,0.0,S0,nrmin)
-
-!   D0=matmul(transpose(U),D)
-   call dgemm('t','n',nrmin,nrens,nrobs,1.0,U,nrobs,D,nrobs,0.0,D0,nrmin)
-
-   do m=1,nrmin
+   call dgemm('T','N',r,nrens,nrobs,1.0,U,nrobs,S,nrobs,0.0,S0,r)
+   call dgemm('T','N',r,nrens,nrobs,1.0,U,nrobs,D,nrobs,0.0,D0,r)
+   S=0.0
+   D=0.0
+   do m=1,k
       S(m,:)=sigma(m)*S0(m,:)
       D(m,:)=sigma(m)*D0(m,:)
    enddo
-
-   if (nrmin < nrobs) then
-      do m=nrmin+1,nrobs
-         S(m,:)=0.0
-         D(m,:)=0.0
-      enddo
-   endif
-
-!   print '(a)','S0:'
-!   do m=1,nrsigma
-!      print '(i5,10f10.4)',m,S(m,1:10)
-!   enddo
-!   print '(a)','D0:'
-!   do m=1,nrsigma
-!      print '(i5,10f10.4)',m,D(m,1:10)
-!   enddo
-
 end subroutine
-end module
+end module m_preexact

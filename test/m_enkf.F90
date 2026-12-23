@@ -1,295 +1,194 @@
 module m_enkf
+   implicit none
 contains
 
-subroutine enkf(mem,nx,nrens,obs,obsvar,obspos,nrobs,mode_analysis,truncation,covmodel,dx,rh,rd,&
-               &lrandrot,lsymsqrt,inflate,infmult,local,robs,obstreshold,E,ne)
-
-   use m_getD
-   use m_obspert
+subroutine enkf(mem,nx,nrens,obs,obsvar,obspos,nrobs,mode_analysis,truncation,covmodel,dx,rh,rd, &
+                lrandrot,lsymsqrt,inflate,infmult,local,robs,obstreshold,E,ne)
+! Example wrapper: scalar observations taken directly from the state.
+! E and mode_analysis are never changed. robs is measured in grid cells.
+! Modes 10,11,21 use the prescribed variance for diagonal R.
+! For Gaussian errors the common E ensemble estimates the covariance;
+! mode 10 uses its diagonal only (mode 0 whitens correlated errors).
    use m_preexact
    use m_wtime
-   implicit none
-   integer, intent(in) :: nx
-   integer, intent(in) :: nrens
-   integer, intent(in) :: ne
-   integer, intent(in) :: nrobs
-   integer, intent(inout) :: mode_analysis
-
-   real,    intent(inout) :: mem(nx,nrens)
-   real,    intent(in) :: obs(nrobs)
-   real,    intent(in) :: obsvar
+   integer, intent(in) :: nx,nrens,ne,nrobs,mode_analysis,local,inflate
+   real, intent(inout) :: mem(nx,nrens)
+   real, intent(in) :: obs(nrobs),obsvar,E(nrobs,nrens*ne)
    integer, intent(in) :: obspos(nrobs)
-
-   logical, intent(in) :: lrandrot
-   logical, intent(in) :: lsymsqrt
-
-   integer, intent(in) :: local
-   real,    intent(in) :: robs          ! influence radii for the measurements
-   real,    intent(in) :: obstreshold
-
-   integer, intent(in) :: inflate
-   real, intent(in)    :: infmult
-
-   real,    intent(in) :: truncation
+   logical, intent(in) :: lrandrot,lsymsqrt
+   real, intent(in) :: robs,obstreshold,infmult,truncation,dx,rh,rd
    character(len=8), intent(in) :: covmodel
-   real,    intent(in) :: dx
-   real,    intent(in) :: rh
-   real,    intent(in) :: rd
 
-   real,    intent(inout) :: E(nrobs,nrens*ne)
-   integer iprt
-   character(len=2) tag2
+   real, allocatable :: S(:,:),Eu(:,:),Ep(:,:),innovation(:),meanS(:),scaling(:)
+   real, allocatable :: submem(:,:),subS(:,:),subE(:,:),subEp(:,:),subinnov(:),errinf(:),centered(:)
+   real stdA,stdS,corr
+   integer i,m,j,nobs,icall,nre
+   integer, allocatable :: idx(:)
+   logical prescribed_diag
 
-   real, allocatable :: D0(:,:)
-   real, allocatable :: S0(:,:)
+   if (nrens < 2 .or. ne < 1 .or. nrobs < 0 .or. nx < 0) error stop 'enkf: invalid dimensions'
+   if (.not.(obsvar > 0.0)) error stop 'enkf: invalid observation variance'
+   if (local < 0 .or. local > 2) error stop 'enkf: invalid localization mode'
+   if (local == 1 .and. robs < 0.0) error stop 'enkf: invalid localization radius'
+   if (local == 2 .and. .not.(obstreshold >= 0.0 .and. obstreshold < 1.0)) &
+      error stop 'enkf: invalid correlation cutoff'
+   if (dx <= 0.0 .or. rh < 0.0 .or. rd < 0.0) error stop 'enkf: invalid spatial parameters'
+   if (covmodel /= 'diagonal' .and. covmodel /= 'gaussian') error stop 'enkf: invalid covariance model'
+   select case(mode_analysis)
+   case(0,10,11,12,13,21,22,23)
+   case default
+      error stop 'enkf: invalid analysis mode'
+   end select
+   if (nrobs == 0 .or. nx == 0) return
+   if (any(obspos < 1) .or. any(obspos > nx)) error stop 'enkf: observation index out of bounds'
 
-   real, allocatable :: ES(:,:)
+   nre=nrens*ne
+   prescribed_diag=covmodel=='diagonal' .and. &
+                   (mode_analysis==10 .or. mode_analysis==11 .or. mode_analysis==21)
+   if (covmodel=='gaussian' .and. mode_analysis==10) &
+      print '(a)','enkf: mode 10 uses only the diagonal of the Gaussian covariance; use mode 0 for whitening'
 
-   real :: innovation(nrobs)
-   real :: R(nrobs,nrobs)
-   real :: D(nrobs,nrens)
-   real :: S(nrobs,nrens)
-   real :: meanS(nrobs)
-   real :: scaling(nrobs)
-   real :: errinf(nrobs)
-
-   integer iens,m,i,j
-   logical :: lupdate_randrot=.true.
-
-! Local analysis variables
-   integer l,icall
-   logical lobs(nrobs)           ! which measurements are active
-   integer nobs
-   integer nrmin,nre
-   logical local_rot
-   real corr(nrobs),stdA,aveA,stdS
-!   real dist
-   real, allocatable, dimension(:,:) :: subS,subE,subD, subR
-   real, allocatable, dimension(:,:)   :: submem
-   real, allocatable :: subinnovation(:)
-! End Local analysis variables
-
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Observe ensemble to construct the matrix S=HA
-   do iens =1, nrens
-      do m =1, nrobs
-         S(m,iens)      =  mem(obspos(m),iens)
-      enddo
+   allocate(S(nrobs,nrens),Eu(nrobs,nre),Ep(nrobs,nrens),innovation(nrobs),meanS(nrobs),scaling(nrobs))
+   do j=1,nrens
+      S(:,j)=mem(obspos,j)
    enddo
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Construct ensemble of measurements D=d+E
-   do iens=1,nrens
-      do m=1,nrobs
-         D(m,iens)=obs(m)+E(m,iens)
-      enddo
-   enddo
-
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Compute innovation D'=D-HA
-   D=D-S
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Compute mean(HA)
-   meanS=0.0
-   do iens=1,nrens
+   meanS=sum(S,dim=2)/real(nrens)
+   innovation=obs-meanS
    do m=1,nrobs
-      meanS(m)=meanS(m)+S(m,iens)
-   enddo
-   enddo
-   meanS=(1.0/float(nrens))*meanS
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Compute HA'=HA-mean(HA)
-   do iens=1,nrens
-      S(:,iens)=S(:,iens)-meanS(:)
-   enddo
-
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-   R=0.0
-   if (mode_analysis==11 .or. mode_analysis==21) then
-      print '(a,a)','       enkf: Exact R using covariance model: ',trim(covmodel)
-
-      select case (trim(covmodel))
-      case ('diagonal')
-         do m=1,nrobs
-            R(m,m)=obsvar
-         enddo
-      case ('gaussian')
-         allocate(ES(nrobs,10000))
-         print '(a)','main: sampling measurement pert into ES(nrobs,10000)'
-         call obspert(ES,10000,nrobs,.true.,dx,rd,covmodel,obspos)
-         ES(:,:)=sqrt(obsvar)*ES(:,:)
-         R=matmul(ES,transpose(ES))/real(10000-1)
-         deallocate(ES)
-      case default
-         print '(a,a)','       enkf: covmodel is invalid : ',trim(covmodel)
-      end select
-
-   else
-      print '(a,a)',   '       enkf: lowrank R using covariance model: ',trim(covmodel)
-      print '(a,i6,a)','       enkf: lowrank R generated using ',ne*nrens,' realizations'
-      R=matmul(E,transpose(E))/float(nrens*ne-1)
-   endif
-
-
-   do m =1, nrobs
-      innovation(m)      = obs(m)- meanS(m)
-   enddo
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! Scaling of matrices
-   print '(a)','       enkf: scale matrices'
-   do m=1,nrobs
-      scaling(m)=1./sqrt(R(m,m))
-      S(m,:)=scaling(m)*S(m,:)
-      E(m,:)=scaling(m)*E(m,:)
-      D(m,:)=scaling(m)*D(m,:)
-      innovation(m)=scaling(m)*innovation(m)
-   enddo
-
-   do j=1,nrobs
-   do i=1,nrobs
-      R(i,j)=scaling(i)*R(i,j)*scaling(j)
-   enddo
-   enddo
-
-
-   if (local==0) then
-      if (mode_analysis==0) then
-         call cputimeA('       CPU start analysis 00')
-         print '(a,i2)','       enkf: Running mode_analysis=0 case: ',mode_analysis
-         nre=nrens*ne
-         nrmin=min(nrobs,nre)
-         call preexact(E,S,D,nrobs,nrens,nre)
-         allocate(S0(nrmin,nrens))
-         allocate(D0(nrmin,nrens))
-         S0(1:nrmin,1:nrens)=S(1:nrmin,1:nrens)
-         D0(1:nrmin,1:nrens)=D(1:nrmin,1:nrens)
-
-         mode_analysis=10
-         print '(a,i2)','       enkf: calling global analysis with mode: ',mode_analysis
-         call analysis(mem, R, E, S0, D0, innovation, nx, nrens, nrmin, .false., truncation, mode_analysis, &
-                         lrandrot, lupdate_randrot, lsymsqrt, inflate, infmult, ne)
-         deallocate(S0,D0)
-         call cputimeB('       CPU finishd analysis 00')
-
+      S(m,:)=S(m,:)-meanS(m)
+      Eu(m,:)=E(m,:)-sum(E(m,:))/real(nre)
+      if (prescribed_diag) then
+         scaling(m)=1.0/sqrt(obsvar)
       else
-         print '(a,i2)','       enkf: calling global analysis with mode: ',mode_analysis
-         write(tag2,'(I2.2)')mode_analysis
-         call cputimeA('       CPU start analysis '//tag2)
-         call analysis(mem, R, E, S, D, innovation, nx, nrens, nrobs, .false., truncation, mode_analysis, &
-                         lrandrot, lupdate_randrot, lsymsqrt, inflate, infmult, ne)
-         call cputimeB('       CPU analysis '//tag2)
+         scaling(m)=norm2(Eu(m,:))/sqrt(real(nre-1))
+         if (.not.(scaling(m) > sqrt(tiny(1.0)))) error stop 'enkf: zero sampled observation variance'
+         scaling(m)=1.0/scaling(m)
       endif
+      Eu(m,:)=scaling(m)*Eu(m,:)
+      S(m,:)=scaling(m)*S(m,:)
+      innovation(m)=scaling(m)*innovation(m)
 
+! The first N of M centered samples need not themselves have zero mean.
+! Recenter this subset for stochastic innovations, without changing Eu or E.
+! sqrt((N)/(N-1)) is NOT applied here: these are ordinary error samples.
+      Ep(m,:)=Eu(m,1:nrens)-sum(Eu(m,1:nrens))/real(nrens)
+   enddo
 
-
-
-
-
+   if (local == 0) then
+      call cputimeA('       CPU start global analysis')
+      allocate(errinf(nrobs))
+      errinf=1.0
+      call apply_update(mem,S,Eu,Ep,innovation,errinf,.true.)
+      call cputimeB('       CPU finish global analysis')
    else
-      print '(a,i2)','       enkf: calling local analysis with mode: ',mode_analysis,local
+      allocate(idx(nrobs),errinf(nrobs),centered(nrens))
       icall=0
       do i=1,nx
          nobs=0
-         lobs(:)=.false.
-
-
-
-! Distace based localization
+         errinf=1.0
          if (local == 1) then
             do m=1,nrobs
                if (real(abs(obspos(m)-i)) < robs) then
-                  lobs(m)=.true.
                   nobs=nobs+1
+                  idx(nobs)=m
                endif
             enddo
-         endif
-
-! Adaptive localization
-         if(local == 2) then
-            stdA=0.0
-            aveA=0.0
-            do l=1,nrens
-               aveA=aveA+mem(i,l)
-               stdA=stdA+mem(i,l)*mem(i,l)
-            enddo
-            aveA=aveA/real(nrens)
-            stdA=stdA/real(nrens)
-            stdA=stdA-aveA**2
-            stdA=sqrt(stdA)
-
+         else
+            centered=mem(i,:)-sum(mem(i,:))/real(nrens)
+            stdA=norm2(centered)
+            if (stdA <= sqrt(tiny(1.0))) cycle
             do m=1,nrobs
-               corr(m)=0.0
-               stdS=0.0
-               do l=1,nrens
-                  stdS=stdS+S(m,l)*S(m,l)
-                  corr(m)=corr(m)+S(m,l)*mem(i,l)
-               enddo
-               stdS=sqrt(stdS/real(nrens))
-               corr(m)=corr(m)/real(nrens)
-               corr(m)=corr(m)/(stdS*stdA)
-            enddo
-
-            do m=1,nrobs
-               if (abs(corr(m)) > obstreshold) then
-                  lobs(m)=.true.
+               stdS=norm2(S(m,:))
+               if (stdS <= sqrt(tiny(1.0))) cycle
+               corr=dot_product(centered/stdA,S(m,:)/stdS)
+               corr=max(-1.0,min(1.0,corr))
+               if (abs(corr) > obstreshold) then
                   nobs=nobs+1
-                  errinf(nobs)=measerrinf(obstreshold,corr(m),0,10.0)
-            !      print *,'errinf:',m,nobs,corr(m),errinf(nobs)
+                  idx(nobs)=m
+                  ! Retain the original hard-threshold localization (inf=0).
+                  errinf(nobs)=measerrinf(obstreshold,corr,0,10.0)
                endif
             enddo
-            iprt=printlocal(lobs,nrobs,nobs)
          endif
+         if (nobs==0) cycle
 
-
-         if (nobs > 0) then
-            allocate(subD(nobs,nrens))
-            allocate(subE(nobs,nrens*ne))
-            allocate(subS(nobs,nrens))
-            allocate(subR(nobs,nobs))
-            call getD(D,subD,nrobs,nrens,lobs,nobs) ! the innovations to use
-            call getD(E,subE,nrobs,nrens*ne,lobs,nobs) ! the observation errors to use
-            subR=matmul(subE,transpose(subE))/float(nrens*ne)
-            do m=1,nobs
-               subE(m,:)=errinf(m)*subE(m,:)
-            enddo
-            call getD(S,subS,nrobs,nrens,lobs,nobs) ! the HA' to use
-            allocate(subinnovation(nobs))
-            allocate(submem(1,nrens))
-            l=0
-            do m =1, nrobs
-               if (lobs(m)) then
-                  l=l+1
-                  subinnovation(l)      = obs(m)- meanS(m)
-               endif
-            enddo
-
-
-            submem(1,:)=mem(i,:)
-            icall=icall+1
-            if (lupdate_randrot .and. icall==1) then
-                local_rot=.true.
-            else
-                local_rot=.false.
-            endif
-            call analysis(submem, subR, subE, subS, subD, subinnovation, 1, nrens, nobs, .false., truncation, mode_analysis, &
-                         lrandrot, local_rot, lsymsqrt, inflate, infmult, ne)
-            mem(i,:)=submem(1,:)
-            deallocate(subD, subE, subS, subR, subinnovation, submem)
-         endif
+         allocate(submem(1,nrens),subS(nobs,nrens),subE(nobs,nre),subEp(nobs,nrens),subinnov(nobs))
+         submem(1,:)=mem(i,:)
+         subS=S(idx(1:nobs),:)
+         subE=Eu(idx(1:nobs),:)
+         subEp=Ep(idx(1:nobs),:)
+         subinnov=innovation(idx(1:nobs))
+         call apply_update(submem,subS,subE,subEp,subinnov,errinf(1:nobs),icall==0)
+         mem(i,:)=submem(1,:)
+         icall=icall+1
+         deallocate(submem,subS,subE,subEp,subinnov)
       enddo
    endif
-   print '(a)','       enkf: done'
 
+contains
 
+subroutine apply_update(A,Sl,El,Epl,innovl,factors,update_rotation)
+! One common path for global and local analysis. Covariance construction is
+! deferred until this point, so perturbation-based modes need no dense R.
+   real, contiguous, intent(inout) :: A(:,:),Sl(:,:),El(:,:)
+   real, intent(in) :: Epl(:,:),innovl(:),factors(:)
+   logical, intent(in) :: update_rotation
+   real, allocatable :: Rl(:,:),Dl(:,:),S0(:,:),D0(:,:),Rdummy(:,:),Edummy(:,:)
+   integer k,j,m,nd,rank,mode
 
-end subroutine
+   m=size(Sl,1)
+   nd=size(A,1)
+   mode=mode_analysis
+   allocate(Dl(m,nrens))
+   ! For the global call Sl and El are already scaled. Error inflation
+   ! multiplies the error standard deviation, not the model anomalies.
+   do k=1,m
+      if (.not.(factors(k)>0.0)) error stop 'enkf: invalid local error scale'
+      El(k,:)=factors(k)*El(k,:)
+      Dl(k,:)=innovl(k)+factors(k)*Epl(k,:)-Sl(k,:)
+   enddo
 
+   select case(mode)
+   case(0)
+      call preexact(El,Sl,Dl,m,nrens,nre,rank)
+      if (rank==0) return
+      allocate(S0(rank,nrens),D0(rank,nrens),Rdummy(rank,1),Edummy(rank,1))
+      S0=Sl(1:rank,:)
+      D0=Dl(1:rank,:)
+      Rdummy=0.0
+      ! E and innovation are not read by mode 10.
+      Edummy=0.0
+      call analysis(A,Rdummy,Edummy,S0,D0,innovl(1:rank),nd,nrens,rank,.false.,truncation,10, &
+                    lrandrot,update_rotation,lsymsqrt,inflate,infmult,ne)
+      return
+   case(10)
+      ! S and D must be whitened for the local diagonal covariance.
+      do k=1,m
+         Sl(k,:)=Sl(k,:)/factors(k)
+         Dl(k,:)=Dl(k,:)/factors(k)
+      enddo
+      allocate(Rl(m,1))
+      Rl=0.0
+   case(13,23)
+      allocate(Rl(m,1))
+      Rl=0.0
+   case(11,12,21,22)
+      allocate(Rl(m,m))
+      if (prescribed_diag) then
+         Rl=0.0
+         do j=1,m
+            Rl(j,j)=factors(j)**2
+         enddo
+      else
+         call dgemm('N','T',m,m,nre,1.0/real(nre-1),El,m,El,m,0.0,Rl,m)
+      endif
+   end select
+
+   call analysis(A,Rl,El,Sl,Dl,innovl,nd,nrens,m,.false.,truncation,mode, &
+                 lrandrot,update_rotation,lsymsqrt,inflate,infmult,ne)
+end subroutine apply_update
+
+end subroutine enkf
 
 integer function printlocal(lobs,nrobs,nobs)
    integer, intent(in) :: nrobs
@@ -311,9 +210,7 @@ real function measerrinf(cutoff,corr,inf,mininf)
    integer, intent(in) :: inf
    real, parameter :: pi=3.1415927
    real a,b,c,fx
-   c=sqrt(sqrt(cutoff))
-   a=-c/(1.0-c)
-   b=1.0/(1.0-c)
+   if (.not.(cutoff >= 0.0 .and. cutoff < 1.0)) error stop "measerrinf: invalid cutoff"
    if (abs(corr) .le. cutoff) then
       fx=0.0
       measerrinf=0.0
@@ -340,7 +237,7 @@ real function measerrinf(cutoff,corr,inf,mininf)
          fx=0.5-0.5*cos((a+b*sqrt(sqrt(abs(corr))))*pi)
          measerrinf=1.0/(fx+0.001)
       case default
-         print *,'measerrinf: not define inf=',inf
+         error stop 'measerrinf: invalid inflation function'
       end select
       measerrinf=min(mininf,measerrinf)
    endif
