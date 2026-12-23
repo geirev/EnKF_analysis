@@ -1,5 +1,5 @@
 X5sqrt	mod_anafunc.F90	/^subroutine X5sqrt(X2,nrobs,nrens,nrmin,X5,lrandrot/
-analysis	analysis.F90	/^subroutine analysis(A, R, E, S, D, innov, ndim, nr/
+analysis	m_analysis.F90	/^subroutine analysis(A, R, E, S, D, innov, ndim, nr/
 analysis2_EnOI	analysis2_EnOI.F90	/^subroutine analysis2_EnOI(A,psi,D, R, S, ndim, nre/
 dumpX3	mod_anafunc.F90	/^subroutine dumpX3(X3,S,nrobs,nrens)$/
 dumpX5	mod_anafunc.F90	/^subroutine dumpX5(X5,nrens)$/
@@ -15,6 +15,7 @@ inflationfactor	mod_anafunc.F90	/^subroutine inflationfactor(X5,nrens,inffac)$/
 lowrankCee	mod_anafunc.F90	/^subroutine lowrankCee(B,nrmin,nrobs,nrens,R,U0,sig/
 lowrankCinv	mod_anafunc.F90	/^subroutine lowrankCinv(S,R,nrobs,nrens,nrmin,W,eig/
 lowrankE	mod_anafunc.F90	/^subroutine lowrankE(S,E,nrobs,nrens,nrmin,W,eig,tr/
+m_analysis	m_analysis.F90	/^module m_analysis$/
 meanX5	mod_anafunc.F90	/^subroutine meanX5(nrens,nrobs,nrmin,S,W,eig,innov,/
 mean_preserving_rotation	m_mean_preserving_rotation.F90	/^subroutine mean_preserving_rotation(Up,nrens)$/
 multa	m_multa.F90	/^subroutine multa(A, X, ndim, nrens, iblkmax)$/

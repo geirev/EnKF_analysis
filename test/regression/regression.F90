@@ -1,4 +1,5 @@
 program regression
+   use m_analysis, only: analysis
    use mod_anafunc, only: eigsign,inflationfactor_variance
    use m_enkf, only: enkf
    use m_preexact, only: preexact
@@ -16,19 +17,6 @@ program regression
    real :: Szero(m,n),Dzero(m,n),emptyS(0,n),emptyD(0,n),emptyR(0,1),emptyE(0,1),emptyI(0)
    integer :: i,j,icase,info,mode,rank,seedsize,tests
    integer, allocatable :: seed(:)
-
-! An explicit-shape interface illustrates that even with interface checking,
-! whole multidimensional explicit-shape arrays can use sequence association.
-! The actual routine remains an external procedure, not a module procedure.
-   interface
-      subroutine analysis(A,R,E,S,D,innov,ndim,nrens,nrobs,verbose,truncation,mode, &
-                          lrandrot,lupdate_randrot,lsymsqrt,inflate,infmult,ne)
-         integer, intent(in) :: ndim,nrens,nrobs,mode,inflate,ne
-         real, intent(inout) :: A(ndim,nrens)
-         real, intent(in) :: R(nrobs,*),E(nrobs,*),S(nrobs,nrens),D(nrobs,nrens),innov(nrobs),truncation,infmult
-         logical, intent(in) :: verbose,lrandrot,lupdate_randrot,lsymsqrt
-      end subroutine
-   end interface
 
    tests=0
    call random_seed(size=seedsize)
@@ -227,6 +215,8 @@ subroutine large_subspace
    integer, parameter :: nl=4,ml=7,nd=12,nel=3,merr=nl*nel
    real state0(nd,nl),state(nd,nl),pred(ml,nl),err(ml,merr),covr(ml,ml),pert(ml,nl)
    real delta(ml),DL(ml,nl),ref(nd,nl),Eonly(ml,1),mean1(nd),mean2(nd),an1(nd,nl),an2(nd,nl)
+   real state3(2,6,nl)
+   real, allocatable :: state4(:,:,:,:)
    integer i,j
    do j=1,nl
       do i=1,nd
@@ -251,6 +241,21 @@ subroutine large_subspace
    call analysis(ref,covr,Eonly,pred,DL,delta,nd,nl,ml,.false.,1.0,12,.false.,.true.,.true.,0,1.0,nel)
    call analysis(state,Eonly,err,pred,DL,delta,nd,nl,ml,.false.,1.0,13,.false.,.true.,.true.,0,1.0,nel)
    call check('m>N stochastic subspace equivalence, X5 branch',maxval(abs(ref-state)),tol)
+
+   ! Nontrivial spatial dimensions, member last. The module procedure must
+   ! interpret the same storage as A(nd,nl). RESHAPE is used here solely
+   ! to prepare and compare the test arrays, not at the analysis call.
+   state3=reshape(state0,shape(state3))
+   allocate(state4(2,2,3,nl))
+   state4=reshape(state0,shape(state4))
+   ! Use the same mode as the 2D reference to isolate array association.
+   call analysis(state3,Eonly,err,pred,DL,delta,nd,nl,ml,.false.,1.0,13,.false.,.true.,.true.,0,1.0,nel)
+   call check('rank-3 nontrivial state via module',maxval(abs(reshape(state3,shape(state))-state)),tol)
+   call analysis(state4,Eonly,err,pred,DL,delta,nd,nl,ml,.false.,1.0,13,.false.,.true.,.true.,0,1.0,nel)
+   call check('rank-4 allocatable state via module',maxval(abs(reshape(state4,shape(state))-state)),tol)
+   state4=reshape(state0,shape(state4))
+   call assumed_shape_caller(state4,err,pred,DL,delta,nl,ml,nel)
+   call check('rank-4 contiguous assumed-shape caller',maxval(abs(reshape(state4,shape(state))-state)),tol)
    ref=state0
    state=state0
    call analysis(ref,covr,Eonly,pred,DL,delta,nd,nl,ml,.false.,1.0,22,.false.,.true.,.true.,0,1.0,nel)
@@ -264,6 +269,20 @@ subroutine large_subspace
    call check('m>N SQRT projected mean',maxval(abs(mean1-mean2)),tol)
    call check('m>N SQRT projected covariance',maxval(abs(matmul(an1,transpose(an1))-matmul(an2,transpose(an2)))),tol)
 end subroutine large_subspace
+
+subroutine assumed_shape_caller(ensemble,err,pred,DL,delta,nl,ml,nel)
+! Model-style routine receiving a contiguous multidimensional ensemble.
+   integer, intent(in) :: nl,ml,nel
+   real, contiguous, intent(inout) :: ensemble(:,:,:,:)
+   real, intent(in) :: err(ml,nl*nel),pred(ml,nl),DL(ml,nl),delta(ml)
+   real Rdummy(ml,1)
+   integer nd
+   nd=size(ensemble,1)*size(ensemble,2)*size(ensemble,3)
+   if (size(ensemble,4)/=nl) error stop 'ensemble size mismatch'
+   Rdummy=0.0
+   call analysis(ensemble,Rdummy,err,pred,DL,delta,nd,nl,ml,.false.,1.0,13, &
+                 .false.,.true.,.true.,0,1.0,nel)
+end subroutine assumed_shape_caller
 
 subroutine check(label,err,tolerance)
    character(len=*), intent(in) :: label

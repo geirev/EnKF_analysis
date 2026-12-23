@@ -45,6 +45,7 @@ $(builddir)/%.o: %.F90 MODEL.CPP makefile $(analysislib) $(samplingarchive) | $(
 	cat MODEL.CPP "$<" | $(CPP) -traditional -P $(CPPARCH) $(CPPMODEL) $(CPPFLAGS) > "$(builddir)/$*.f90"
 	cd "$(builddir)" && $(CF90) $(FFLAGS) $(F90FLG) -c "$*.f90" -o "$*.o"
 
+# m_analysis.mod is supplied before any test compilation by $(analysislib).
 $(builddir)/m_enkf.o: $(addprefix $(builddir)/,m_preexact.o m_wtime.o)
 $(builddir)/m_obspert.o: $(builddir)/mod_dimensions.o
 $(builddir)/main.o: $(addprefix $(builddir)/,m_dumpensemble.o m_enkf.o m_measurements.o m_obspert.o mod_dimensions.o m_residuals.o m_tecsol.o)

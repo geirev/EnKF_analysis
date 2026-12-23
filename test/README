@@ -1,7 +1,17 @@
-This is a test code for the EnKF analysis schemes.
+EnKF analysis tests
 
-The EnKF analysis is run using different version of the update scheme.
+The original 1D example (main.F90) exercises all analysis modes using
+m_enkf.F90, which imports analysis from m_analysis and supports global
+and local analysis. The example requires EnKF_sampling and FFTW3.
 
-The m_enkf.F90 routine is an extensive implementation for local analysis.
+Build from the repository root:
+    make -C test -j
+    testEnKF
 
-To compile and link, you also need to install the Sampling distribution
+The deterministic numerical regression suite tests the module interface,
+including rank-three and rank-four state arrays, as well as the numerical
+analysis algorithms and limiting cases. Only BLAS and LAPACK are required.
+Run from the repository root:
+    make -C lib check
+or:
+    bash test/regression/run.sh

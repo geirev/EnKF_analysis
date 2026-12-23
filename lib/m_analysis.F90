@@ -1,7 +1,14 @@
+module m_analysis
+   implicit none
+   private
+   public :: analysis
+contains
+
 subroutine analysis(A, R, E, S, D, innov, ndim, nrens, nrobs, verbose, truncation, mode, &
                     lrandrot,lupdate_randrot,lsymsqrt,inflate,infmult,ne)
-! External procedure deliberately retained for sequence association with
+! Explicit-shape A permits sequence association with contiguous
 ! multidimensional state arrays laid out as (state dimensions, member).
+! Callers import analysis via USE m_analysis, ONLY: analysis.
 ! Compile with the same real precision as the calling application and BLAS
 ! (the existing library build uses -fdefault-real-8).
 !
@@ -125,3 +132,5 @@ subroutine analysis(A, R, E, S, D, innov, ndim, nrens, nrobs, verbose, truncatio
       A(:,j)=ave+(A(:,j)-ave)*inffac
    enddo
 end subroutine analysis
+
+end module m_analysis

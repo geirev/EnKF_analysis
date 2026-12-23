@@ -1,0 +1,346 @@
+diff --git a/README.md b/README.md
+index 8cc527c..8e96473 100644
+--- a/README.md
++++ b/README.md
+@@ -41,24 +41,62 @@ It uses an isolated temporary build and exits with a nonzero status on failure.
+ 
+ ## Calling the library
+ 
+-`analysis` remains an **external** subroutine with the original positional API:
++The analysis subroutine is provided by module `m_analysis` in
++`lib/m_analysis.F90`. The argument list and the numerical algorithms are
++unchanged. Import the module in every calling procedure:
+ 
+ ```fortran
++use m_analysis, only: analysis
++! Declare arrays and other arguments as usual.
+ call analysis(A, R, E, S, D, innov, ndim, nrens, nrobs, verbose, &
+               truncation, mode, lrandrot, lupdate_randrot, lsymsqrt, &
+               inflate, infmult, ne)
+ ```
+ 
+ The library uses real arrays with double-precision BLAS/LAPACK. Compile the
+-caller and the library consistently (GNU Fortran: `-fdefault-real-8`).
+-This preserves the existing precision and calling convention rather than
+-introducing a new module-based interface.
+-
+-The state ensemble is viewed as an explicit-shape array `A(ndim,nrens)`.
+-For a contiguous Fortran array laid out with the member dimension last, such as
+-`A(nx,ny,nz,nrens)`, set `ndim=nx*ny*nz` and pass it directly through
+-sequence association. There is no need to reshape or copy the state.
+-Noncontiguous sections do not have this same direct-storage guarantee.
++caller and the library consistently (GNU Fortran: `-fdefault-real-8`). Make
++the generated `m_analysis.mod` available to the compiler, for example
++with `-I/path/to/EnKF_analysis/build`; link with `libenkfanalysis.a`
++and BLAS/LAPACK.
++
++**Migration from the external routine:** remove any old `external analysis`
++or manually declared interface for `analysis`, import `m_analysis` instead,
++and recompile the application. The old external symbol is no longer provided.
++Remove `lib/analysis.F90` when upgrading by copying files. Use a clean build
++directory to avoid stale objects or module files.
++
++### Multidimensional state ensembles
++
++The state argument retains its explicit-shape declaration:
++
++```fortran
++real, intent(inout) :: A(ndim,nrens)
++```
++
++For a contiguous Fortran array with the member index last, sequence
++association permits a direct call with a different array rank:
++
++```fortran
++use m_analysis, only: analysis
++! nx, ny, nz and nrens must be defined before allocation.
++real, allocatable :: A(:,:,:,:)
++
++! Allocate/initialize A and all other analysis inputs.
++allocate(A(nx,ny,nz,nrens))
++ndim = nx*ny*nz
++call analysis(A, R, E, S, D, innov, ndim, nrens, nrobs, verbose, &
++              truncation, mode, lrandrot, lupdate_randrot, lsymsqrt, &
++              inflate, infmult, ne)
++```
++
++No explicit reshape or copy of the ensemble is required. All state dimensions
++must precede the member dimension, the actual array must contain enough
++elements, and every caller must use the same real kind as the library.
++Noncontiguous sections can cause temporary copies. Keeping the dummy
++argument explicit-shape (rather than assumed-shape `A(:,:)`) is essential
++to accepting arrays of differing rank directly. The regression suite tests
++rank-two, rank-three and rank-four actual arrays, including a contiguous
++assumed-shape caller.
+ 
+ Let N = nrens, m = nrobs, and M = N*ne:
+ 
+diff --git a/lib/depends.file b/lib/depends.file
+index 9f9401c..4c645ab 100644
+--- a/lib/depends.file
++++ b/lib/depends.file
+@@ -1,11 +1,11 @@
+ analysis2_EnOI.o:      makefile
+ analysis2_EnOI.o:      mod_anafunc.o
+ analysis2_EnOI.o:      MODEL.CPP
+-analysis.o:      makefile
+-analysis.o:      m_ensmean.o
+-analysis.o:      m_multa.o
+-analysis.o:      mod_anafunc.o
+-analysis.o:      MODEL.CPP
++m_analysis.o:      makefile
++m_analysis.o:      m_ensmean.o
++m_analysis.o:      m_multa.o
++m_analysis.o:      mod_anafunc.o
++m_analysis.o:      MODEL.CPP
+ m_ensmean.o:      makefile
+ m_ensmean.o:      MODEL.CPP
+ m_ensvar.o:      makefile
+diff --git a/lib/analysis.F90 b/lib/m_analysis.F90
+similarity index 95%
+rename from lib/analysis.F90
+rename to lib/m_analysis.F90
+index d58dd4e..0a6c5d7 100644
+--- a/lib/analysis.F90
++++ b/lib/m_analysis.F90
+@@ -1,7 +1,14 @@
++module m_analysis
++   implicit none
++   private
++   public :: analysis
++contains
++
+ subroutine analysis(A, R, E, S, D, innov, ndim, nrens, nrobs, verbose, truncation, mode, &
+                     lrandrot,lupdate_randrot,lsymsqrt,inflate,infmult,ne)
+-! External procedure deliberately retained for sequence association with
++! Explicit-shape A permits sequence association with contiguous
+ ! multidimensional state arrays laid out as (state dimensions, member).
++! Callers import analysis via USE m_analysis, ONLY: analysis.
+ ! Compile with the same real precision as the calling application and BLAS
+ ! (the existing library build uses -fdefault-real-8).
+ !
+@@ -125,3 +132,5 @@ subroutine analysis(A, R, E, S, D, innov, ndim, nrens, nrobs, verbose, truncatio
+       A(:,j)=ave+(A(:,j)-ave)*inffac
+    enddo
+ end subroutine analysis
++
++end module m_analysis
+diff --git a/lib/makefile b/lib/makefile
+index 2ebc31b..3b5098e 100644
+--- a/lib/makefile
++++ b/lib/makefile
+@@ -31,11 +31,14 @@ $(builddir)/%.o: %.F90 MODEL.CPP makefile | $(builddir)
+ # Explicit Fortran module dependencies for parallel builds.
+ $(builddir)/m_mean_preserving_rotation.o: $(builddir)/m_randrot.o
+ $(builddir)/mod_anafunc.o: $(addprefix $(builddir)/,m_ensmean.o m_multa.o m_random2.o m_randrot.o m_mean_preserving_rotation.o)
+-$(builddir)/analysis.o: $(addprefix $(builddir)/,mod_anafunc.o m_multa.o m_ensmean.o)
++$(builddir)/m_analysis.o: $(addprefix $(builddir)/,mod_anafunc.o m_multa.o m_ensmean.o)
+ $(builddir)/analysis2_EnOI.o: $(builddir)/mod_anafunc.o
+ 
+-$(archive): $(OBJECTS)
+-	$(AR) rcs "$@" $(OBJECTS)
++# Recreate the archive so renamed/removed objects cannot survive as members.
++$(archive): $(OBJECTS) source.files makefile
++	rm -f "$@.tmp"
++	$(AR) rcs "$@.tmp" $(OBJECTS)
++	mv -f "$@.tmp" "$@"
+ 
+ # Compatibility with the old unqualified archive target.
+ .PHONY: $(TARGET)
+@@ -46,7 +49,7 @@ check:
+ 
+ # Clean only the files generated by this library, not every shared-build object.
+ clean:
+-	rm -f $(OBJECTS) $(OBJECTS:.o=.f90) $(addprefix $(builddir)/,m_ensmean.mod m_ensvar.mod m_multa.mod m_random2.mod m_randrot.mod m_mean_preserving_rotation.mod mod_anafunc.mod) "$(archive)"
++	rm -f $(OBJECTS) $(OBJECTS:.o=.f90) $(addprefix $(builddir)/,m_ensmean.mod m_ensvar.mod m_multa.mod m_random2.mod m_randrot.mod m_mean_preserving_rotation.mod mod_anafunc.mod m_analysis.mod) "$(archive)"
+ 
+ # Source/dependency regeneration is explicit; never concurrent with a build.
+ new: source depend
+diff --git a/lib/source.files b/lib/source.files
+index 7c3f24f..2af27a4 100644
+--- a/lib/source.files
++++ b/lib/source.files
+@@ -1,6 +1,6 @@
+ F90SOURCE = \
+ 	analysis2_EnOI.F90\
+-	analysis.F90\
++	m_analysis.F90\
+ 	m_ensmean.F90\
+ 	m_ensvar.F90\
+ 	m_mean_preserving_rotation.F90\
+diff --git a/lib/tags b/lib/tags
+index f88ce77..5136a8a 100644
+--- a/lib/tags
++++ b/lib/tags
+@@ -1,5 +1,5 @@
+ X5sqrt	mod_anafunc.F90	/^subroutine X5sqrt(X2,nrobs,nrens,nrmin,X5,lrandrot/
+-analysis	analysis.F90	/^subroutine analysis(A, R, E, S, D, innov, ndim, nr/
++analysis	m_analysis.F90	/^subroutine analysis(A, R, E, S, D, innov, ndim, nr/
+ analysis2_EnOI	analysis2_EnOI.F90	/^subroutine analysis2_EnOI(A,psi,D, R, S, ndim, nre/
+ dumpX3	mod_anafunc.F90	/^subroutine dumpX3(X3,S,nrobs,nrens)$/
+ dumpX5	mod_anafunc.F90	/^subroutine dumpX5(X5,nrens)$/
+@@ -15,6 +15,7 @@ inflationfactor	mod_anafunc.F90	/^subroutine inflationfactor(X5,nrens,inffac)$/
+ lowrankCee	mod_anafunc.F90	/^subroutine lowrankCee(B,nrmin,nrobs,nrens,R,U0,sig/
+ lowrankCinv	mod_anafunc.F90	/^subroutine lowrankCinv(S,R,nrobs,nrens,nrmin,W,eig/
+ lowrankE	mod_anafunc.F90	/^subroutine lowrankE(S,E,nrobs,nrens,nrmin,W,eig,tr/
++m_analysis	m_analysis.F90	/^module m_analysis$/
+ meanX5	mod_anafunc.F90	/^subroutine meanX5(nrens,nrobs,nrmin,S,W,eig,innov,/
+ mean_preserving_rotation	m_mean_preserving_rotation.F90	/^subroutine mean_preserving_rotation(Up,nrens)$/
+ multa	m_multa.F90	/^subroutine multa(A, X, ndim, nrens, iblkmax)$/
+diff --git a/test/README b/test/README
+index cfd2777..9b4b974 100644
+--- a/test/README
++++ b/test/README
+@@ -1,7 +1,17 @@
+-This is a test code for the EnKF analysis schemes.
++EnKF analysis tests
+ 
+-The EnKF analysis is run using different version of the update scheme.
++The original 1D example (main.F90) exercises all analysis modes using
++m_enkf.F90, which imports analysis from m_analysis and supports global
++and local analysis. The example requires EnKF_sampling and FFTW3.
+ 
+-The m_enkf.F90 routine is an extensive implementation for local analysis.
++Build from the repository root:
++    make -C test -j
++    testEnKF
+ 
+-To compile and link, you also need to install the Sampling distribution
++The deterministic numerical regression suite tests the module interface,
++including rank-three and rank-four state arrays, as well as the numerical
++analysis algorithms and limiting cases. Only BLAS and LAPACK are required.
++Run from the repository root:
++    make -C lib check
++or:
++    bash test/regression/run.sh
+diff --git a/test/depends.file b/test/depends.file
+index 0e6135c..cd27f9e 100644
+--- a/test/depends.file
++++ b/test/depends.file
+@@ -15,6 +15,7 @@ main.o:      m_tecsol.o
+ m_dumpensemble.o:      makefile
+ m_dumpensemble.o:      MODEL.CPP
+ m_enkf.o:      makefile
++m_enkf.o:      m_analysis.o
+ m_enkf.o:      MODEL.CPP
+ m_enkf.o:      m_preexact.o
+ m_enkf.o:      m_wtime.o
+diff --git a/test/m_enkf.F90 b/test/m_enkf.F90
+index c9def59..d1d0417 100644
+--- a/test/m_enkf.F90
++++ b/test/m_enkf.F90
+@@ -9,6 +9,7 @@ subroutine enkf(mem,nx,nrens,obs,obsvar,obspos,nrobs,mode_analysis,truncation,co
+ ! Modes 10,11,21 use the prescribed variance for diagonal R.
+ ! For Gaussian errors the common E ensemble estimates the covariance;
+ ! mode 10 uses its diagonal only (mode 0 whitens correlated errors).
++   use m_analysis, only: analysis
+    use m_preexact
+    use m_wtime
+    integer, intent(in) :: nx,nrens,ne,nrobs,mode_analysis,local,inflate
+diff --git a/test/makefile b/test/makefile
+index 817570b..27242b3 100644
+--- a/test/makefile
++++ b/test/makefile
+@@ -45,6 +45,7 @@ $(builddir)/%.o: %.F90 MODEL.CPP makefile $(analysislib) $(samplingarchive) | $(
+ 	cat MODEL.CPP "$<" | $(CPP) -traditional -P $(CPPARCH) $(CPPMODEL) $(CPPFLAGS) > "$(builddir)/$*.f90"
+ 	cd "$(builddir)" && $(CF90) $(FFLAGS) $(F90FLG) -c "$*.f90" -o "$*.o"
+ 
++# m_analysis.mod is supplied before any test compilation by $(analysislib).
+ $(builddir)/m_enkf.o: $(addprefix $(builddir)/,m_preexact.o m_wtime.o)
+ $(builddir)/m_obspert.o: $(builddir)/mod_dimensions.o
+ $(builddir)/main.o: $(addprefix $(builddir)/,m_dumpensemble.o m_enkf.o m_measurements.o m_obspert.o mod_dimensions.o m_residuals.o m_tecsol.o)
+diff --git a/test/regression/regression.F90 b/test/regression/regression.F90
+index a711dbe..9bccabc 100644
+--- a/test/regression/regression.F90
++++ b/test/regression/regression.F90
+@@ -1,4 +1,5 @@
+ program regression
++   use m_analysis, only: analysis
+    use mod_anafunc, only: eigsign,inflationfactor_variance
+    use m_enkf, only: enkf
+    use m_preexact, only: preexact
+@@ -17,19 +18,6 @@ program regression
+    integer :: i,j,icase,info,mode,rank,seedsize,tests
+    integer, allocatable :: seed(:)
+ 
+-! An explicit-shape interface illustrates that even with interface checking,
+-! whole multidimensional explicit-shape arrays can use sequence association.
+-! The actual routine remains an external procedure, not a module procedure.
+-   interface
+-      subroutine analysis(A,R,E,S,D,innov,ndim,nrens,nrobs,verbose,truncation,mode, &
+-                          lrandrot,lupdate_randrot,lsymsqrt,inflate,infmult,ne)
+-         integer, intent(in) :: ndim,nrens,nrobs,mode,inflate,ne
+-         real, intent(inout) :: A(ndim,nrens)
+-         real, intent(in) :: R(nrobs,*),E(nrobs,*),S(nrobs,nrens),D(nrobs,nrens),innov(nrobs),truncation,infmult
+-         logical, intent(in) :: verbose,lrandrot,lupdate_randrot,lsymsqrt
+-      end subroutine
+-   end interface
+-
+    tests=0
+    call random_seed(size=seedsize)
+    allocate(seed(seedsize))
+@@ -227,6 +215,8 @@ subroutine large_subspace
+    integer, parameter :: nl=4,ml=7,nd=12,nel=3,merr=nl*nel
+    real state0(nd,nl),state(nd,nl),pred(ml,nl),err(ml,merr),covr(ml,ml),pert(ml,nl)
+    real delta(ml),DL(ml,nl),ref(nd,nl),Eonly(ml,1),mean1(nd),mean2(nd),an1(nd,nl),an2(nd,nl)
++   real state3(2,6,nl)
++   real, allocatable :: state4(:,:,:,:)
+    integer i,j
+    do j=1,nl
+       do i=1,nd
+@@ -251,6 +241,21 @@ subroutine large_subspace
+    call analysis(ref,covr,Eonly,pred,DL,delta,nd,nl,ml,.false.,1.0,12,.false.,.true.,.true.,0,1.0,nel)
+    call analysis(state,Eonly,err,pred,DL,delta,nd,nl,ml,.false.,1.0,13,.false.,.true.,.true.,0,1.0,nel)
+    call check('m>N stochastic subspace equivalence, X5 branch',maxval(abs(ref-state)),tol)
++
++   ! Nontrivial spatial dimensions, member last. The module procedure must
++   ! interpret the same storage as A(nd,nl). RESHAPE is used here solely
++   ! to prepare and compare the test arrays, not at the analysis call.
++   state3=reshape(state0,shape(state3))
++   allocate(state4(2,2,3,nl))
++   state4=reshape(state0,shape(state4))
++   ! Use the same mode as the 2D reference to isolate array association.
++   call analysis(state3,Eonly,err,pred,DL,delta,nd,nl,ml,.false.,1.0,13,.false.,.true.,.true.,0,1.0,nel)
++   call check('rank-3 nontrivial state via module',maxval(abs(reshape(state3,shape(state))-state)),tol)
++   call analysis(state4,Eonly,err,pred,DL,delta,nd,nl,ml,.false.,1.0,13,.false.,.true.,.true.,0,1.0,nel)
++   call check('rank-4 allocatable state via module',maxval(abs(reshape(state4,shape(state))-state)),tol)
++   state4=reshape(state0,shape(state4))
++   call assumed_shape_caller(state4,err,pred,DL,delta,nl,ml,nel)
++   call check('rank-4 contiguous assumed-shape caller',maxval(abs(reshape(state4,shape(state))-state)),tol)
+    ref=state0
+    state=state0
+    call analysis(ref,covr,Eonly,pred,DL,delta,nd,nl,ml,.false.,1.0,22,.false.,.true.,.true.,0,1.0,nel)
+@@ -265,6 +270,20 @@ subroutine large_subspace
+    call check('m>N SQRT projected covariance',maxval(abs(matmul(an1,transpose(an1))-matmul(an2,transpose(an2)))),tol)
+ end subroutine large_subspace
+ 
++subroutine assumed_shape_caller(ensemble,err,pred,DL,delta,nl,ml,nel)
++! Model-style routine receiving a contiguous multidimensional ensemble.
++   integer, intent(in) :: nl,ml,nel
++   real, contiguous, intent(inout) :: ensemble(:,:,:,:)
++   real, intent(in) :: err(ml,nl*nel),pred(ml,nl),DL(ml,nl),delta(ml)
++   real Rdummy(ml,1)
++   integer nd
++   nd=size(ensemble,1)*size(ensemble,2)*size(ensemble,3)
++   if (size(ensemble,4)/=nl) error stop 'ensemble size mismatch'
++   Rdummy=0.0
++   call analysis(ensemble,Rdummy,err,pred,DL,delta,nd,nl,ml,.false.,1.0,13, &
++                 .false.,.true.,.true.,0,1.0,nel)
++end subroutine assumed_shape_caller
++
+ subroutine check(label,err,tolerance)
+    character(len=*), intent(in) :: label
+    real, intent(in) :: err,tolerance
+diff --git a/test/regression/run.sh b/test/regression/run.sh
+index 4847f21..24dc226 100755
+--- a/test/regression/run.sh
++++ b/test/regression/run.sh
+@@ -12,7 +12,7 @@ read -r -a libs <<< "${LIBS:--llapack -lblas}"
+ "$FC" "${flags[@]}" -c \
+  "$repo/lib/m_ensmean.F90" "$repo/lib/m_ensvar.F90" "$repo/lib/m_multa.F90" \
+  "$repo/lib/m_random2.F90" "$repo/lib/m_randrot.F90" "$repo/lib/m_mean_preserving_rotation.F90" \
+- "$repo/lib/mod_anafunc.F90" "$repo/lib/analysis.F90" "$repo/lib/analysis2_EnOI.F90" \
++ "$repo/lib/mod_anafunc.F90" "$repo/lib/m_analysis.F90" "$repo/lib/analysis2_EnOI.F90" \
+  "$repo/test/m_preexact.F90" "$repo/test/m_wtime.F90" "$repo/test/m_enkf.F90"
+ "$FC" "${flags[@]}" -o regression "$here/regression.F90" ./*.o "${libs[@]}"
+ ./regression

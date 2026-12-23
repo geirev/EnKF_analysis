@@ -9,6 +9,7 @@ subroutine enkf(mem,nx,nrens,obs,obsvar,obspos,nrobs,mode_analysis,truncation,co
 ! Modes 10,11,21 use the prescribed variance for diagonal R.
 ! For Gaussian errors the common E ensemble estimates the covariance;
 ! mode 10 uses its diagonal only (mode 0 whitens correlated errors).
+   use m_analysis, only: analysis
    use m_preexact
    use m_wtime
    integer, intent(in) :: nx,nrens,ne,nrobs,mode_analysis,local,inflate

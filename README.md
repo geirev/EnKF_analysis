@@ -41,24 +41,62 @@ It uses an isolated temporary build and exits with a nonzero status on failure.
 
 ## Calling the library
 
-`analysis` remains an **external** subroutine with the original positional API:
+The analysis subroutine is provided by module `m_analysis` in
+`lib/m_analysis.F90`. The argument list and the numerical algorithms are
+unchanged. Import the module in every calling procedure:
 
 ```fortran
+use m_analysis, only: analysis
+! Declare arrays and other arguments as usual.
 call analysis(A, R, E, S, D, innov, ndim, nrens, nrobs, verbose, &
               truncation, mode, lrandrot, lupdate_randrot, lsymsqrt, &
               inflate, infmult, ne)
 ```
 
 The library uses real arrays with double-precision BLAS/LAPACK. Compile the
-caller and the library consistently (GNU Fortran: `-fdefault-real-8`).
-This preserves the existing precision and calling convention rather than
-introducing a new module-based interface.
+caller and the library consistently (GNU Fortran: `-fdefault-real-8`). Make
+the generated `m_analysis.mod` available to the compiler, for example
+with `-I/path/to/EnKF_analysis/build`; link with `libenkfanalysis.a`
+and BLAS/LAPACK.
 
-The state ensemble is viewed as an explicit-shape array `A(ndim,nrens)`.
-For a contiguous Fortran array laid out with the member dimension last, such as
-`A(nx,ny,nz,nrens)`, set `ndim=nx*ny*nz` and pass it directly through
-sequence association. There is no need to reshape or copy the state.
-Noncontiguous sections do not have this same direct-storage guarantee.
+**Migration from the external routine:** remove any old `external analysis`
+or manually declared interface for `analysis`, import `m_analysis` instead,
+and recompile the application. The old external symbol is no longer provided.
+Remove `lib/analysis.F90` when upgrading by copying files. Use a clean build
+directory to avoid stale objects or module files.
+
+### Multidimensional state ensembles
+
+The state argument retains its explicit-shape declaration:
+
+```fortran
+real, intent(inout) :: A(ndim,nrens)
+```
+
+For a contiguous Fortran array with the member index last, sequence
+association permits a direct call with a different array rank:
+
+```fortran
+use m_analysis, only: analysis
+! nx, ny, nz and nrens must be defined before allocation.
+real, allocatable :: A(:,:,:,:)
+
+! Allocate/initialize A and all other analysis inputs.
+allocate(A(nx,ny,nz,nrens))
+ndim = nx*ny*nz
+call analysis(A, R, E, S, D, innov, ndim, nrens, nrobs, verbose, &
+              truncation, mode, lrandrot, lupdate_randrot, lsymsqrt, &
+              inflate, infmult, ne)
+```
+
+No explicit reshape or copy of the ensemble is required. All state dimensions
+must precede the member dimension, the actual array must contain enough
+elements, and every caller must use the same real kind as the library.
+Noncontiguous sections can cause temporary copies. Keeping the dummy
+argument explicit-shape (rather than assumed-shape `A(:,:)`) is essential
+to accepting arrays of differing rank directly. The regression suite tests
+rank-two, rank-three and rank-four actual arrays, including a contiguous
+assumed-shape caller.
 
 Let N = nrens, m = nrobs, and M = N*ne:
 
