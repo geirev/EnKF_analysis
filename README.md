@@ -29,6 +29,40 @@ Use a clean/separate build directory when changing compiler or precision flags.
 `DEBUG=1` enables array checks and floating-point traps with GNU Fortran.
 `CF90`, `FFLAGS`, `LINKFLAGS`, `LIBS`, and `SAMPLING_DIR` can be overridden.
 
+### Compilation options
+
+Both Makefiles compile the original uppercase `.F90` files directly in
+the selected build directory. Compiler-managed preprocessing replaces the
+old `MODEL.CPP` files and generated intermediate `.f90` sources. Pass any
+preprocessor definitions using `CPPFLAGS="-DNAME"` (no definitions are
+required by the current EnKF analysis sources).
+
+Plain `make` still builds the library (or builds and installs the test
+example), and now displays the available options and selected flags.
+`make help` displays options without compiling.
+
+```sh
+make -C lib help
+make -C lib -j8 DEBUG=1
+make -C lib -j8 COMPILER=gnu SHOW_OPTIONS=0
+make -C lib -j8 COMPILER=nvhpc
+make -C test -j8 BINDIR="$HOME/bin"
+```
+
+GNU Fortran is the default. The optional LBM-style `GFORTRAN=1` or
+`GFORTRAN=0` selects GNU or NVIDIA Fortran, respectively (use either this
+switch or `COMPILER`, not both). All configurations require double-precision
+default REAL for the analysis BLAS/LAPACK interface. The default GNU flags
+retain `-fdefault-real-8`; NVIDIA uses `-r8`. Custom `FFLAGS` must retain
+the appropriate precision option. The test Makefile calls the updated
+EnKF_sampling library build with `PRECISION=double`.
+
+The Makefiles track compiler flags to rebuild when settings change.
+`make new` regenerates source and local module dependencies without
+preprocessing with a separate external command. Dependencies from the two
+libraries are ordered before the test sources for parallel compilation.
+Use a separate BUILD for concurrent builds with different settings.
+
 The deterministic regression suite requires only BLAS and LAPACK:
 
 ```sh
