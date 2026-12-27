@@ -224,5 +224,4 @@ changing the shared sampling API.
 
 - lib: core analysis and static-library build.
 - test: 1D stochastic example, localization wrapper and deterministic regression suite.
-- support: optional model-specific state and I/O routines.
 - doc: mathematical and illustrative documentation.
