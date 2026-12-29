@@ -2,7 +2,8 @@
 
 Fortran ensemble Kalman analysis routines for stochastic and deterministic
 (square-root) updates, with observation-space and projected subspace inversion,
-mean-preserving rotations, inflation, and an example of global/local analysis.
+mean-preserving rotations, inflation, iterative ensemble smoothing (IES),
+ES-MDA, and an example of global/local analysis.
 
 ## Build and test
 
@@ -98,6 +99,206 @@ or manually declared interface for `analysis`, import `m_analysis` instead,
 and recompile the application. The old external symbol is no longer provided.
 Remove `lib/analysis.F90` when upgrading by copying files. Use a clean build
 directory to avoid stale objects or module files.
+
+### Common ensemble interface: A, D, Y
+
+The new module `m_assimilation` provides a model-independent interface.
+The existing `m_analysis::analysis` routine and its argument list are
+unchanged. New applications can supply the three physical ensembles directly:
+
+| Argument | Dimensions | Meaning |
+|---|---|---|
+| `A` | ndim by N | Model ensemble, with member index last; updated in place |
+| `D` | m by N | Perturbed observations, **not innovations** |
+| `Y` | m by N | Measurements predicted from the current model ensemble |
+
+Here N = nrens and m = nrobs. No centering or whitening is required at the
+call site. Internally, with the mean taken over ensemble members,
+
+- `d = mean(D)`;
+- `E = D - d` (centered error perturbations);
+- `R = E*transpose(E)/(N-1)` (sample observation-error covariance);
+- `S = Y - mean(Y)` (unnormalized observation anomalies);
+- `innov = d - mean(Y)` and `H = D - Y`.
+
+Supply centered perturbations around the actual observation vector if its
+mean must equal that vector exactly. D and Y are not modified by
+`assimilation`, `ies_step` or `esmda_step`.
+
+#### Single EnKF or ES analysis
+
+```fortran
+use m_assimilation, only: assimilation
+! A(ndim,nrens), D(nrobs,nrens), Y(nrobs,nrens)
+call assimilation(A,D,Y,ndim,nrens,nrobs,mode=13,truncation=0.99)
+```
+
+The new routine supports all seven analysis modes (10, 11, 12, 13, 21,
+22, 23) and delegates to the existing analysis implementation. Optional
+keywords `verbose`, `lrandrot`, `lupdate_randrot`, `lsymsqrt`, `inflate`,
+and `infmult` correspond to the legacy arguments. By default, there is
+no inflation or rotation, and the symmetric square root is used.
+
+A known covariance can optionally be passed with `R_known=R` (full symmetric
+matrix), or `sigma=obs_std` (diagonal covariance, with standard deviations
+rather than variances). Supply at most one. By default, covariance-based modes
+use the sample R. The exact mode 10 performs Cholesky whitening internally.
+
+**High-dimensional observations:** sample R has rank at most N-1. Exact
+mode 10 therefore requires a known positive-definite covariance or diagonal
+standard deviations when m >= N, or if the sample R is otherwise singular.
+Modes 13 and 23 instead operate directly on the centered error ensemble E;
+they do not allocate a dense m-by-m R. If supplied with `R_known` or `sigma`,
+they use it for whitening/preconditioning, not to replace E in the inversion.
+Without those options they operate in the supplied observation coordinates.
+For truncated inversions the choice of scaling can affect the approximation.
+
+#### ES-MDA
+
+The routine `esmda_step` is an alternative stochastic analysis based on
+one call to the IES kernel. Modes 10 (exact) and 13 (sampled) are supported.
+Each step starts from the current ensemble (a new prior) with W=0 and unit
+step length. For inflation alpha, the library uses
+
+```text
+D_alpha = d + sqrt(alpha) * E
+R_alpha = alpha * R
+```
+
+The supplied D must contain **uninflated** perturbations; the routine
+inflates these internally. Use the same measurement vector d at all steps,
+generate fresh centered perturbations for each step, and choose alpha values
+such that sum(1/alpha)=1. A single step with alpha=1 is ES.
+
+For example, in a caller-managed experiment:
+
+```fortran
+use m_assimilation, only: esmda_step
+! nmda >= 1. Before each call, run the model to obtain Y and
+! generate a fresh uninflated perturbed observation ensemble D.
+do iter=1,nmda
+   call predict(A,Y,ndim,nrens,nrobs)
+   call generate_perturbed_observations(D)
+   call esmda_step(A,D,Y,ndim,nrens,nrobs,alpha=real(nmda), &
+                   mode=13,truncation=0.99,sigma=obs_std)
+enddo
+```
+
+The model and sampling operations in this example are supplied by the
+application. EnKF_analysis itself has no dependency on EnKF_sampling or on a
+specific model.
+
+For an in-process model, `esmda_solve` is an optional driver:
+
+```fortran
+use m_assimilation, only: esmda_solve
+! Dseq(nrobs,nrens,nmda) contains the independently perturbed ensembles.
+! Y contains the initial predicted measurements from A.
+call esmda_solve(A,Dseq,Y,ndim,nrens,nrobs,nmda,predict, &
+                 mode=13,truncation=0.99,sigma=obs_std)
+```
+
+The driver defaults to alpha=nmda and accepts an optional `alpha(:)`
+sequence satisfying the reciprocal-sum condition. It evaluates the
+forward-model callback after each step, including the final step, so A and
+Y are consistent on return. The callback must have the interface
+
+```fortran
+subroutine predict(A,Y,ndim,nrens,nrobs)
+   integer, intent(in) :: ndim,nrens,nrobs
+   real, intent(in) :: A(ndim,nrens)
+   real, intent(out) :: Y(nrobs,nrens)
+   ! Run model and evaluate the observation operator for every member.
+end subroutine
+```
+
+Use the step interface rather than allocating Dseq if the perturbation
+ensembles are generated on demand or the forward models run externally.
+
+#### Iterative ensemble smoother (IES)
+
+The IES iterations use one fixed original prior ensemble A0 and the
+transformation X = I + W/sqrt(N-1). The coefficient matrix W(N,N) is
+initialized to zero and retained between accepted iterations. D remains
+fixed during an IES sequence.
+
+For external forward simulations, `ies_step` proposes a trial update and
+`ies_cost` evaluates its cost after a new model simulation:
+
+```fortran
+use m_assimilation, only: ies_step, ies_cost
+! At begins from A0; Y corresponds to the current accepted W and model ensemble.
+! D does not change between trials.
+Wtrial=W
+call ies_step(At,D,Y,Wtrial,ndim,nrens,nrobs,steplength, &
+              mode=13,truncation=0.99,sigma=obs_std,A0=A0)
+call predict(At,Ytrial,ndim,nrens,nrobs)
+call ies_cost(D,Ytrial,Wtrial,nrens,nrobs,trial_cost,sigma=obs_std)
+! Accept (At,Ytrial,Wtrial) together, or reject and retain (A,Y,W).
+```
+
+If A0 is not passed, the first argument At must already contain the
+original prior ensemble (not its current updated value).
+The cost is the sum of squared coefficients and whitened residuals over
+all members (twice the quadratic objective). Use the same covariance
+metric for all trials. The reusable `m_ies_steplength::accept_trial`
+routine accepts a nonincreasing finite cost, and halves the step length
+on rejection.
+
+An optional driver performs the accept/reject loop when the forward
+simulation is available as a callback:
+
+```fortran
+use m_assimilation, only: ies_solve
+! A starts from the original prior; Y contains the initial predictions.
+! W(nrens,nrens) is an output; costs(max_trials) is optional.
+call ies_solve(A,D,Y,W,ndim,nrens,nrobs,predict,max_trials, &
+               steplength=0.4,mode=13,truncation=0.99,sigma=obs_std, &
+               cost_history=costs,ntrials=ntrials)
+```
+
+The driver fixes the initial observation-error whitening, starts W at zero
+and uses the original prior for every trial. Rejected trials do not modify
+the accepted A, Y or W. It stops after `max_trials` (including rejected
+trials) or when the step length drops below `min_steplength` (default 0.01).
+The cost history records the accepted cost after each trial, with unused
+entries filled by the last accepted cost. Success means the requested
+procedure completed, not necessarily convergence.
+
+The driver and `ies_cost` require a positive-definite covariance for the
+cost even with mode 13. For high-dimensional observations, provide
+`R_known` or `sigma` explicitly. The basic `ies_step` can instead use
+mode 13 without a dense covariance or cost evaluation. To use the same
+metric as the driver in a manually managed loop, supply the same covariance
+to both `ies_step` and `ies_cost`.
+
+The low-level `m_ies::ies(Y,D,W,nrens,nrobs,steplength,mode_analysis,truncation)`
+signature is retained from EnKF_MS. It assumes that the input observation
+ensembles already use the intended common scaling (whitened for mode 10).
+It updates W only, using the original ensemble-space formulation. It skips
+the dense Omega solve when W is zero. The module also exports
+`ensemble_transform` and `apply_coefficients` for applying W to a state or
+trajectory ensemble.
+
+#### Errors and library dependencies
+
+All high-level routines support an optional integer `info` result:
+0 = success, 1 = invalid inputs, 2 = covariance cannot be used,
+3 = numerical/forward-model failure. If absent, detected errors terminate
+with an error message. The legacy LAPACK/SVD helpers retain their established
+fatal-error behavior for failures inside those helpers. Forward-model callbacks
+are responsible for handling their own simulator failures (a nonfinite
+prediction is rejected by the IES driver).
+
+Only BLAS and LAPACK are needed for the library, including the new
+smoothers. The new drivers do not implement spatial localization, adaptive
+inflation, square-root IES or Levenberg–Marquardt damping. Those options
+are separate from the existing analysis routine.
+
+Regression tests compare the A,D,Y interface with an independent observation-space
+reference, including the stochastic and square-root modes, exact/sample
+inversions, IES fixed points and rejected trials, ES-MDA with a nonuniform
+inflation sequence, and rank-deficient observation ensembles.
 
 ### Multidimensional state ensembles
 

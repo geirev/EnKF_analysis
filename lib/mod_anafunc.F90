@@ -104,7 +104,7 @@ subroutine eigsign(eig,nrobs,truncation)
 
    if (.not.(truncation > 0.0 .and. truncation <= 1.0)) error stop 'eigsign: invalid truncation'
    largest=maxval(abs(eig))
-   if (largest == 0.0) return
+   if (largest <= 0.0) return
    tol=epsilon(1.0)*real(nrobs)*largest
    if (minval(eig) < -tol) error stop 'eigsign: covariance has negative eigenvalues'
    where (eig <= tol) eig=0.0
@@ -436,7 +436,7 @@ subroutine svdS(S,nrobs,nrens,nrmin,U0,sig0,truncation)
    if (ierr /= 0) error stop 'svdS: SVD failed'
 
    largest=maxval(sig0)
-   if (largest == 0.0) return
+   if (largest <= 0.0) return
    tol=epsilon(1.0)*real(max(nrobs,nrens))*largest
    where (sig0 <= tol) sig0=0.0
    total=sum((sig0/largest)**2)
